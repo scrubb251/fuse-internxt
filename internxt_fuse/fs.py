@@ -1,0 +1,434 @@
+"""pyfuse3 filesystem on top of InternxtAPI.
+
+Design
+  * Inodes map 1:1 to Internxt folder/file UUIDs (kept in memory).
+  * Directory listings are cached for `dir_ttl` seconds.
+  * Read-only opens stream ranges straight from the network (AES-CTR allows
+    decrypting at any offset) with a small read-ahead buffer.
+  * Writable opens materialise the whole file in a local cache file; on
+    flush/close a dirty file is encrypted and uploaded as a new network
+    object and the Drive entry is created or replaced.
+"""
+
+from __future__ import annotations
+
+import errno
+import logging
+import os
+import stat
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import pyfuse3
+import trio
+
+from .api import InternxtError, join_name
+
+log = logging.getLogger("internxt_fuse")
+
+READAHEAD = 4 * 1024 * 1024
+
+
+@dataclass
+class Node:
+    inode: int
+    kind: str  # "dir" | "file"
+    name: str
+    parent: int
+    uuid: str | None  # None for files created locally but not yet uploaded
+    size: int = 0
+    mtime: float = 0.0
+    file_id: str | None = None
+    children: dict[str, int] | None = None
+    listed_at: float = 0.0
+
+
+@dataclass
+class OpenFile:
+    node: Node
+    refs: int = 0
+    path: str | None = None  # local cache file (writable mode)
+    dirty: bool = False
+    buf_off: int = 0
+    buf: bytes = b""
+    lock: trio.Lock = field(default_factory=trio.Lock)
+
+
+def _ts(item: dict) -> float:
+    for k in ("modificationTime", "updatedAt", "createdAt"):
+        v = item.get(k)
+        if v:
+            try:
+                return datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+    return time.time()
+
+
+def _err(e: Exception) -> pyfuse3.FUSEError:
+    if isinstance(e, pyfuse3.FUSEError):
+        return e
+    log.exception("backend error")
+    if isinstance(e, InternxtError):
+        return pyfuse3.FUSEError({404: errno.ENOENT, 409: errno.EEXIST, 402: errno.ENOSPC,
+                                  403: errno.EACCES, 401: errno.EACCES}.get(e.status or 0, errno.EIO))
+    return pyfuse3.FUSEError(errno.EIO)
+
+
+class InternxtFS(pyfuse3.Operations):
+    supports_dot_lookup = False
+    enable_writeback_cache = False
+
+    def __init__(self, api, cache_dir: str | None = None, dir_ttl: float = 30.0):
+        super().__init__()
+        self.api = api
+        self.dir_ttl = dir_ttl
+        self.cache_dir = cache_dir or tempfile.mkdtemp(prefix="internxt-fuse-")
+        self.uid, self.gid = os.getuid(), os.getgid()
+        root = Node(pyfuse3.ROOT_INODE, "dir", "", pyfuse3.ROOT_INODE, api.root_uuid, mtime=time.time())
+        self.nodes: dict[int, Node] = {root.inode: root}
+        self.by_uuid: dict[str, int] = {api.root_uuid: root.inode}
+        self.next_inode = pyfuse3.ROOT_INODE + 1
+        self.open_files: dict[int, OpenFile] = {}  # by inode; fh == inode
+        self.dir_handles: dict[int, list[tuple[str, int]]] = {}
+        self.next_dh = 1
+
+    # ------------------------------------------------------------------ util
+
+    def _node(self, inode: int) -> Node:
+        try:
+            return self.nodes[inode]
+        except KeyError:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+
+    def _upsert(self, parent: Node, kind: str, name: str, uuid: str, item: dict) -> Node:
+        ino = self.by_uuid.get(uuid)
+        if ino is None:
+            ino, self.next_inode = self.next_inode, self.next_inode + 1
+            self.by_uuid[uuid] = ino
+            self.nodes[ino] = Node(ino, kind, name, parent.inode, uuid)
+        n = self.nodes[ino]
+        n.name, n.parent = name, parent.inode
+        if ino not in self.open_files or not self.open_files[ino].dirty:
+            n.mtime = _ts(item)
+            if kind == "file":
+                n.size = int(item.get("size") or 0)
+                n.file_id = item.get("fileId")
+        return n
+
+    async def _children(self, d: Node) -> dict[str, int]:
+        if d.kind != "dir":
+            raise pyfuse3.FUSEError(errno.ENOTDIR)
+        if d.children is not None and time.monotonic() - d.listed_at < self.dir_ttl:
+            return d.children
+        try:
+            folders, files = await self.api.list_folder(d.uuid)
+        except Exception as e:
+            raise _err(e)
+        kids: dict[str, int] = {}
+        for f in folders:
+            name = f.get("plainName") or f.get("name")
+            kids[name] = self._upsert(d, "dir", name, f["uuid"], f).inode
+        for f in files:
+            name = join_name(f.get("plainName") or f.get("name"), f.get("type"))
+            kids[name] = self._upsert(d, "file", name, f["uuid"], f).inode
+        # keep local files that are not uploaded yet
+        for name, ino in (d.children or {}).items():
+            n = self.nodes.get(ino)
+            if n and n.uuid is None and name not in kids:
+                kids[name] = ino
+        d.children, d.listed_at = kids, time.monotonic()
+        return kids
+
+    def _attr(self, n: Node) -> pyfuse3.EntryAttributes:
+        a = pyfuse3.EntryAttributes()
+        a.st_ino = n.inode
+        a.generation = 0
+        a.entry_timeout = a.attr_timeout = 5
+        if n.kind == "dir":
+            a.st_mode, a.st_nlink, a.st_size = stat.S_IFDIR | 0o755, 2, 4096
+        else:
+            of = self.open_files.get(n.inode)
+            size = os.path.getsize(of.path) if of and of.path else n.size
+            a.st_mode, a.st_nlink, a.st_size = stat.S_IFREG | 0o644, 1, size
+        a.st_uid, a.st_gid = self.uid, self.gid
+        a.st_blksize = 512 * 1024
+        a.st_blocks = (a.st_size + 511) // 512
+        ns = int(n.mtime * 1e9)
+        a.st_atime_ns = a.st_mtime_ns = a.st_ctime_ns = ns
+        return a
+
+    async def _child(self, parent_inode: int, name: bytes) -> Node:
+        kids = await self._children(self._node(parent_inode))
+        ino = kids.get(os.fsdecode(name))
+        if ino is None:
+            raise pyfuse3.FUSEError(errno.ENOENT)
+        return self.nodes[ino]
+
+    # ------------------------------------------------------------- metadata
+
+    async def lookup(self, parent_inode, name, ctx=None):
+        return self._attr(await self._child(parent_inode, name))
+
+    async def getattr(self, inode, ctx=None):
+        return self._attr(self._node(inode))
+
+    async def setattr(self, inode, attr, fields, fh, ctx):
+        n = self._node(inode)
+        if fields.update_size:
+            if n.kind == "dir":
+                raise pyfuse3.FUSEError(errno.EISDIR)
+            of = await self._materialize(n)
+            try:
+                os.truncate(of.path, attr.st_size)
+                of.dirty = True
+                n.mtime = time.time()
+                if of.refs == 0:
+                    await self._commit(of)
+            finally:
+                if of.refs == 0:
+                    self._drop(of)
+        if fields.update_mtime:
+            n.mtime = attr.st_mtime_ns / 1e9  # kept locally only
+        return self._attr(n)
+
+    async def statfs(self, ctx):
+        s = pyfuse3.StatvfsData()
+        try:
+            used, total = await self.api.usage()
+        except Exception:
+            used, total = 0, 1 << 40
+        bs = 4096
+        s.f_bsize = s.f_frsize = bs
+        s.f_blocks = max(total, used) // bs
+        s.f_bfree = s.f_bavail = max(total - used, 0) // bs
+        s.f_files, s.f_ffree, s.f_favail = 1 << 20, 1 << 20, 1 << 20
+        s.f_namemax = 255
+        return s
+
+    async def opendir(self, inode, ctx):
+        kids = await self._children(self._node(inode))
+        dh, self.next_dh = self.next_dh, self.next_dh + 1
+        self.dir_handles[dh] = sorted(kids.items())
+        return dh
+
+    async def readdir(self, fh, start_id, token):
+        entries = self.dir_handles.get(fh, [])
+        for i in range(start_id, len(entries)):
+            name, ino = entries[i]
+            if ino not in self.nodes:
+                continue
+            if not pyfuse3.readdir_reply(token, os.fsencode(name), self._attr(self.nodes[ino]), i + 1):
+                return
+
+    async def releasedir(self, fh):
+        self.dir_handles.pop(fh, None)
+
+    # ------------------------------------------------------------ mutations
+
+    async def mkdir(self, parent_inode, name, mode, ctx):
+        parent = self._node(parent_inode)
+        kids = await self._children(parent)
+        sname = os.fsdecode(name)
+        if sname in kids:
+            raise pyfuse3.FUSEError(errno.EEXIST)
+        try:
+            item = await self.api.create_folder(parent.uuid, sname)
+        except Exception as e:
+            raise _err(e)
+        n = self._upsert(parent, "dir", sname, item["uuid"], item)
+        n.children, n.listed_at = {}, time.monotonic()
+        kids[sname] = n.inode
+        return self._attr(n)
+
+    async def _remove(self, parent_inode, name, kind):
+        parent = self._node(parent_inode)
+        n = await self._child(parent_inode, name)
+        if kind == "dir":
+            if n.kind != "dir":
+                raise pyfuse3.FUSEError(errno.ENOTDIR)
+            if await self._children(n):
+                raise pyfuse3.FUSEError(errno.ENOTEMPTY)
+        elif n.kind == "dir":
+            raise pyfuse3.FUSEError(errno.EISDIR)
+        if n.uuid:
+            try:
+                await self.api.trash(n.uuid, "folder" if kind == "dir" else "file")
+            except Exception as e:
+                raise _err(e)
+            self.by_uuid.pop(n.uuid, None)
+        parent.children.pop(n.name, None)
+        if n.inode not in self.open_files:
+            self.nodes.pop(n.inode, None)
+        else:
+            n.uuid = None  # still open: becomes an anonymous local file
+
+    async def unlink(self, parent_inode, name, ctx):
+        await self._remove(parent_inode, name, "file")
+
+    async def rmdir(self, parent_inode, name, ctx):
+        await self._remove(parent_inode, name, "dir")
+
+    async def rename(self, old_parent, old_name, new_parent, new_name, flags, ctx):
+        if flags:
+            raise pyfuse3.FUSEError(errno.EINVAL)
+        src_dir, dst_dir = self._node(old_parent), self._node(new_parent)
+        n = await self._child(old_parent, old_name)
+        dst_kids = await self._children(dst_dir)
+        sname = os.fsdecode(new_name)
+        if sname in dst_kids and dst_kids[sname] != n.inode:
+            target = self.nodes[dst_kids[sname]]
+            if target.kind != n.kind:
+                raise pyfuse3.FUSEError(errno.EISDIR if target.kind == "dir" else errno.ENOTDIR)
+            await self._remove(new_parent, new_name, target.kind)
+        try:
+            if n.uuid is not None:
+                if old_parent == new_parent:
+                    await (self.api.rename_folder if n.kind == "dir" else self.api.rename_file)(n.uuid, sname)
+                else:
+                    mover = self.api.move_folder if n.kind == "dir" else self.api.move_file
+                    await mover(n.uuid, dst_dir.uuid, sname)
+        except Exception as e:
+            raise _err(e)
+        src_dir.children.pop(n.name, None)
+        n.name, n.parent = sname, dst_dir.inode
+        dst_kids[sname] = n.inode
+
+    # ------------------------------------------------------------- file I/O
+
+    def _get_open(self, n: Node) -> OpenFile:
+        of = self.open_files.get(n.inode)
+        if of is None:
+            of = self.open_files[n.inode] = OpenFile(n)
+        return of
+
+    async def _materialize(self, n: Node, truncate: bool = False) -> OpenFile:
+        of = self._get_open(n)
+        async with of.lock:
+            if of.path is None:
+                fd, path = tempfile.mkstemp(dir=self.cache_dir)
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        if n.file_id and n.size and not truncate:
+                            async for chunk in self.api.download(n.file_id):
+                                f.write(chunk)
+                except Exception as e:
+                    os.unlink(path)
+                    raise _err(e)
+                of.path, of.buf = path, b""
+                if truncate:
+                    of.dirty = True
+        return of
+
+    async def open(self, inode, flags, ctx):
+        n = self._node(inode)
+        writable = flags & (os.O_WRONLY | os.O_RDWR)
+        if writable:
+            of = await self._materialize(n, truncate=bool(flags & os.O_TRUNC))
+        else:
+            of = self._get_open(n)
+        of.refs += 1
+        fi = pyfuse3.FileInfo(fh=inode)
+        fi.keep_cache = False
+        return fi
+
+    async def create(self, parent_inode, name, mode, flags, ctx):
+        parent = self._node(parent_inode)
+        kids = await self._children(parent)
+        sname = os.fsdecode(name)
+        if sname in kids:
+            raise pyfuse3.FUSEError(errno.EEXIST)
+        ino, self.next_inode = self.next_inode, self.next_inode + 1
+        n = self.nodes[ino] = Node(ino, "file", sname, parent.inode, None, mtime=time.time())
+        kids[sname] = ino
+        of = await self._materialize(n, truncate=True)
+        of.refs += 1
+        return pyfuse3.FileInfo(fh=ino), self._attr(n)
+
+    async def read(self, fh, off, size):
+        of = self.open_files[fh]
+        if of.path:
+            with open(of.path, "rb") as f:
+                f.seek(off)
+                return f.read(size)
+        n = of.node
+        if off >= n.size or not n.file_id:
+            return b""
+        async with of.lock:
+            if not (of.buf_off <= off and off + size <= of.buf_off + len(of.buf)):
+                want = min(max(size, READAHEAD), n.size - off)
+                try:
+                    data = b"".join([c async for c in self.api.download(n.file_id, off, want)])
+                except Exception as e:
+                    raise _err(e)
+                of.buf_off, of.buf = off, data
+            s = off - of.buf_off
+            return of.buf[s:s + size]
+
+    async def write(self, fh, off, buf):
+        of = self.open_files[fh]
+        if of.path is None:
+            raise pyfuse3.FUSEError(errno.EBADF)
+        with open(of.path, "r+b") as f:
+            f.seek(off)
+            f.write(buf)
+        of.dirty = True
+        of.node.mtime = time.time()
+        return len(buf)
+
+    async def _commit(self, of: OpenFile) -> None:
+        """Upload a dirty cache file and create/replace the Drive entry."""
+        n = of.node
+        parent = self.nodes.get(n.parent)
+        if parent is None or (n.uuid is None and n.name not in (parent.children or {})):
+            of.dirty = False  # deleted while open
+            return
+        async with of.lock:
+            size = os.path.getsize(of.path)
+            try:
+                file_id = await self.api.upload(of.path)
+                if n.uuid is None:
+                    item = await self.api.create_file_entry(parent.uuid, n.name, size, file_id)
+                    n.uuid = item["uuid"]
+                    self.by_uuid[n.uuid] = n.inode
+                else:
+                    await self.api.replace_file(n.uuid, file_id, size)
+            except Exception as e:
+                raise _err(e)
+            n.size, n.file_id, n.mtime = size, file_id, time.time()
+            of.dirty = False
+
+    async def flush(self, fh):
+        of = self.open_files.get(fh)
+        if of and of.dirty:
+            await self._commit(of)
+
+    async def fsync(self, fh, datasync):
+        await self.flush(fh)
+
+    def _drop(self, of: OpenFile) -> None:
+        if of.path:
+            try:
+                os.unlink(of.path)
+            except FileNotFoundError:
+                pass
+        self.open_files.pop(of.node.inode, None)
+        n = of.node
+        if n.uuid is None and n.inode in self.nodes and n.name not in (self.nodes[n.parent].children or {}):
+            self.nodes.pop(n.inode, None)
+
+    async def release(self, fh):
+        of = self.open_files.get(fh)
+        if not of:
+            return
+        of.refs -= 1
+        if of.refs <= 0:
+            if of.dirty:
+                try:
+                    await self._commit(of)
+                except pyfuse3.FUSEError:
+                    log.error("upload of %s failed, local copy kept at %s", of.node.name, of.path)
+                    of.path = None  # keep the file on disk for recovery
+            self._drop(of)

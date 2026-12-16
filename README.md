@@ -1,2 +1,54 @@
-# fuse-internxt
-fuse-Modul für die Internxt-API
+# internxt-fuse
+
+Internxt Drive als FUSE-Dateisystem unter Linux (Python, lesen **und** schreiben).
+Ende-zu-Ende-Verschlüsselung bleibt erhalten: Ver- und Entschlüsselung passieren lokal,
+Internxt sieht nur Chiffretext.
+
+> **Status: Prototyp.** Krypto und Dateisystem sind getestet (siehe unten), gegen einen
+> echten Internxt-Account wurde noch nichts ausgeführt.
+
+## Benutzung
+
+```bash
+sudo apt install fuse3 libfuse3-dev pkg-config   # Debian/Ubuntu
+pip install .                                    # installiert pyfuse3, trio, httpx, cryptography
+internxt-fuse login                              # E-Mail, Passwort, ggf. 2FA
+mkdir ~/internxt && internxt-fuse mount ~/internxt
+# Aushängen: Strg+C  oder  fusermount3 -u ~/internxt
+```
+
+Zugangsdaten (JWT + entschlüsselte Mnemonic) liegen in `~/.config/internxt-fuse/credentials.json` (0600).
+Das Passwort selbst wird nicht gespeichert.
+
+## Wie es funktioniert
+
+| Thema | Umsetzung |
+|---|---|
+| FUSE-Bibliothek | `pyfuse3` (async/trio, libfuse3, aktiv gepflegt; `fusepy` ist unmaintained) |
+| Login | `POST /drive/auth/login` → `sKey`; Passwort-Hash = PBKDF2-SHA1(10000) → AES-CBC (CryptoJS-Format, öffentlicher App-Secret) → `POST /drive/auth/cli/login/access` (wie `@internxt/cli`) |
+| Mnemonic | mit dem Passwort entschlüsselt (CryptoJS-AES), daraus alle Dateischlüssel |
+| Dateischlüssel | `sha512(sha512(bip39seed ‖ bucketId)[:32] ‖ index)[:32]`, IV = `index[:16]`, AES-256-CTR |
+| Listing | `GET /drive/folders/v2/content/{uuid}/folders|files` (Cursor-Paginierung), Namen kommen im Klartext (`plainName` + `type`) |
+| Lesen | Shard-URLs via `GET /network/buckets/{bucket}/files/{id}/info`, HTTP-Range + CTR an beliebigem Offset → echtes Streaming/Seeking ohne Komplett-Download |
+| Schreiben | Datei wird lokal zwischengespeichert, bei `flush`/`close` verschlüsselt hochgeladen (`/v2/buckets/…/files/start` → PUT → `finish`, ab 100 MB multipart à 15 MB), dann Drive-Eintrag `POST /drive/files` bzw. `PUT /drive/files/{uuid}` |
+| mkdir/rename/move | `POST /folders`, `PUT …/meta`, `PATCH …/{uuid}` |
+| Löschen | verschiebt in den Papierkorb (`POST /storage/trash/add`), nicht endgültig |
+
+## Getestet
+
+* `tests/test_crypto.py` + Gegenprobe mit Node.js und dem Originalcode aus `internxt/cli`/`inxt-js`:
+  CryptoJS-AES, Dateischlüssel, AES-CTR (inkl. Offsets und Zähler-Überlauf), Shard-Hash, PBKDF2 → identisch.
+* `tests/test_mount.py`: echter Kernel-FUSE-Mount gegen ein In-Memory-Mock der Internxt-API
+  (prüft Bearer-/Basic-Auth, Shard-Hash, Paginierung): Schreiben/Lesen, mkdir/rmdir, rename, move,
+  Append/Truncate/Überschreiben, leere Dateien, Unicode, Random-Access-Reads, statfs.
+
+## Bekannte Lücken / nächste Schritte
+
+1. **Test gegen echten Account** (Login, Upload, Download) – wichtigster offener Punkt. Die API
+   ist nicht öffentlich dokumentiert und der Client sendet `internxt-client: internxt-fuse`; Internxt
+   kann unbekannte Clients ablehnen oder Header (z. B. `x-internxt-desktop-header`) verlangen.
+2. Legacy-Dateien (Format v1, ohne `version`) werden nicht gelesen.
+3. Große Dateien: Schreiben ist Whole-File (lokaler Cache nötig), Multipart-Upload ist bisher sequenziell.
+4. Token-Refresh ist implementiert (`/users/cli/refresh`), aber ungetestet; bei abgelaufenem Token ist `login` nötig.
+5. Konfliktbehandlung bei parallelen Änderungen von mehreren Clients (aktuell: Verzeichnis-Cache 30 s, letzter Schreiber gewinnt).
+6. Workspaces/Teams, geteilte Ordner, Versionierung, systemd-Unit/`/etc/fstab`-Helper, Papierkorb-Ordner.
