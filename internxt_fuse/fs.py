@@ -93,6 +93,7 @@ class InternxtFS(pyfuse3.Operations):
         self._perm_changed_at = 0.0
         self._perm_lock = trio.Lock()
         self._perms_ready = trio.Event()
+        self.perm_error: Exception | None = None  # set when the permissions file could not be loaded
         self._meta: dict = {}  # uuid / file_id of the permissions file in the Drive
         root = Node(pyfuse3.ROOT_INODE, "dir", "", pyfuse3.ROOT_INODE, api.root_uuid, mtime=time.time())
         self.nodes: dict[int, Node] = {root.inode: root}
@@ -210,6 +211,10 @@ class InternxtFS(pyfuse3.Operations):
         self._perms_ready.set()
         await self._perm_flusher()
 
+    async def wait_ready(self) -> None:
+        """Wait until the permission file has been loaded (check `perm_error` afterwards)."""
+        await self._perms_ready.wait()
+
     async def _ready(self) -> None:
         """Requests wait until the permission file has been loaded."""
         await self._perms_ready.wait()
@@ -227,8 +232,9 @@ class InternxtFS(pyfuse3.Operations):
             if raw.strip():
                 self.perms.loads(raw)
             log.info("loaded %d permission entries", len(self.perms.entries))
-        except Exception:
+        except Exception as e:
             log.exception("could not load %s; permissions stay at defaults and will NOT be saved", META_NAME)
+            self.perm_error = e
             self.perms.loaded_ok = False
 
     async def flush_permissions(self) -> None:

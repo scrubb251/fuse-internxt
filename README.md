@@ -55,5 +55,5 @@ Das Passwort selbst wird nicht gespeichert.
 3. Große Dateien: Schreiben ist Whole-File (lokaler Cache nötig), Multipart-Upload ist bisher sequenziell.
 4. Token-Refresh ist implementiert (`/users/cli/refresh`), aber ungetestet; bei abgelaufenem Token ist `login` nötig.
 5. Konfliktbehandlung bei parallelen Änderungen von mehreren Clients (aktuell: Verzeichnis-Cache 30 s, letzter Schreiber gewinnt).
-6. Rechte: ACLs/xattrs fehlen; wird die Rechte-Datei nicht lesbar geladen, werden keine Rechte gespeichert (Log beachten).
+6. Rechte: ACLs/xattrs fehlen. Lässt sich die Rechte-Datei beim Mount nicht laden (Netzwerk, kaputtes JSON, unbekannte Version), bricht `mount` mit Exit-Code 1 ab; eine fehlende Datei ist kein Fehler. Mit `--ignore-permission-errors` wird trotzdem gemountet, Rechte werden dann aber nicht gespeichert, damit die vorhandene Datei nicht überschrieben wird.
 7. Workspaces/Teams, geteilte Ordner, Versionierung, systemd-Unit/`/etc/fstab`-Helper, Papierkorb-Ordner.

@@ -58,9 +58,36 @@ def _daemonize() -> int:
 
 def _report(fd: int | None, ok: bool, text: str = "") -> None:
     if fd is None:
+        if not ok:
+            print(text, file=sys.stderr)
         return
     os.write(fd, (b"ok" if ok else b"er ") + text.encode())
     os.close(fd)
+
+
+async def serve(fs: InternxtFS, ignore_permission_errors: bool, report) -> int:
+    """Run the already initialised filesystem. `report(ok, text)` is called once the mount is usable.
+
+    A permissions file that cannot be loaded aborts the mount (exit code 1) unless
+    `ignore_permission_errors` is set; then the mount continues without saving permissions
+    so that the existing file is never overwritten. A missing file is not an error.
+    """
+    code = 0
+    async with trio.open_nursery() as nursery:
+        nursery.start_soon(pyfuse3.main)
+        await fs.wait_ready()
+        if fs.perm_error is not None and not ignore_permission_errors:
+            msg = (f"Rechte-Datei konnte nicht geladen werden: {fs.perm_error}. "
+                   "Mit --ignore-permission-errors trotzdem mounten (Rechte werden dann nicht gespeichert).")
+            report(False, msg)
+            code = 1
+            pyfuse3.terminate()
+        else:
+            if fs.perm_error is not None:
+                logging.getLogger("internxt_fuse").warning(
+                    "Rechte-Datei nicht ladbar, mounte trotzdem; Rechte werden NICHT gespeichert")
+            report(True)
+    return code
 
 
 def cmd_mount(args) -> int:
@@ -108,16 +135,18 @@ def cmd_mount(args) -> int:
     except BaseException as e:
         _report(status_fd, False, f"Mount fehlgeschlagen: {e}")
         raise
-    _report(status_fd, True)
+    code = 0
     try:
-        trio.run(pyfuse3.main)
+        code = trio.run(serve, fs, args.ignore_permission_errors, lambda ok, text="": _report(status_fd, ok, text))
+        if code:
+            print(f"Mount abgebrochen (Exit-Code {code}); Details im Log.", file=sys.stderr)
     except KeyboardInterrupt:
         pass
     finally:
         pyfuse3.close(unmount=True)
         trio.run(fs.flush_permissions)
         trio.run(client.aclose)
-    return 0
+    return code
 
 
 def main(argv=None) -> None:
@@ -134,6 +163,8 @@ def main(argv=None) -> None:
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")
+    m.add_argument("--ignore-permission-errors", action="store_true",
+                   help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (Rechte werden dann nicht gespeichert)")
     m.add_argument("--allow-other", action="store_true")
     m.add_argument("--debug-fuse", action="store_true")
     m.set_defaults(func=cmd_mount)

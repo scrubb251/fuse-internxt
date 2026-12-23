@@ -132,3 +132,96 @@ def test_store_roundtrip_and_defaults():
     assert s2.entries == {"u1": (0o600, 1000, 1000), "u3": (0o644, 0, 0)}
     with pytest.raises(ValueError):
         s2.loads(b'{"version": 2, "entries": {}}')
+
+
+# ---- loading errors -------------------------------------------------------
+
+def _plant_meta(mock, content: bytes):
+    """Put a (possibly broken) permissions file into the mock Drive root."""
+    import hashlib
+
+    from internxt_fuse import crypto
+    import uuid as uuidlib
+
+    idx = os.urandom(32)
+    key = crypto.file_key(crypto.mnemonic_to_seed(__import__("tests.mock_internxt", fromlist=["x"]).MNEMONIC),
+                          mock.creds.bucket, idx)
+    ct = crypto.ctr_cipher(key, idx[:16]).update(content)
+    fid = uuidlib.uuid4().hex[:24]
+    mock.blobs[fid] = {"index": idx.hex(), "data": ct}
+    u = str(uuidlib.uuid4())
+    mock.files[u] = {"uuid": u, "plainName": ".internxt-fuse-permissions", "type": "json", "size": len(content),
+                     "fileId": fid, "folderUuid": mock.creds.root_folder_uuid, "status": "EXISTS",
+                     "modificationTime": "2026-01-01T00:00:00.000Z"}
+    return u
+
+
+def _serve_in_thread(fs, mp, ignore):
+    """Mount `fs` and run cli.serve; returns (exit code, reports)."""
+    import threading
+
+    import pyfuse3
+    import trio
+
+    from internxt_fuse import cli
+
+    reports = []
+
+    def report(ok, text=""):
+        reports.append((ok, text))
+        if ok:
+            pyfuse3.terminate()  # we only want to know that the mount came up
+
+    pyfuse3.init(fs, str(mp), set(pyfuse3.default_options))
+    result = {}
+    t = threading.Thread(target=lambda: result.update(code=trio.run(cli.serve, fs, ignore, report)), daemon=True)
+    t.start()
+    t.join(10)
+    pyfuse3.close(unmount=True)
+    return result["code"], reports
+
+
+@pytest.mark.parametrize("content", [b"not json", b'{"version": 99, "entries": {}}'])
+def test_unreadable_permissions_file_aborts_mount(tmp_path, mock, content):
+    from internxt_fuse.api import InternxtAPI
+    from internxt_fuse.fs import InternxtFS
+
+    _plant_meta(mock, content)
+    mp = tmp_path / "m"
+    mp.mkdir()
+    fs = InternxtFS(InternxtAPI(mock.creds, save_path=None, transport=mock.transport), cache_dir=str(tmp_path))
+    code, reports = _serve_in_thread(fs, mp, ignore=False)
+    assert code == 1
+    assert reports[0][0] is False and "ignore-permission-errors" in reports[0][1]
+
+
+def test_ignore_flag_mounts_but_never_overwrites_broken_file(tmp_path, mock):
+    broken = b"not json"
+    u = _plant_meta(mock, broken)
+    with mounted(tmp_path, mock) as (mp, fs, run):  # default_options only, no cli involved
+        (mp / "a").write_text("a")
+        os.chmod(mp / "a", 0o600)
+        run(fs.flush_permissions)
+        assert fs.perm_error is not None
+        assert mock.plaintext(u) == broken  # remote file untouched
+        assert len([f for f in mock.files.values() if f["plainName"].startswith(".internxt")]) == 1
+
+    from internxt_fuse.api import InternxtAPI
+    from internxt_fuse.fs import InternxtFS
+
+    mp2 = tmp_path / "m2"
+    mp2.mkdir()
+    fs2 = InternxtFS(InternxtAPI(mock.creds, save_path=None, transport=mock.transport), cache_dir=str(tmp_path))
+    code, reports = _serve_in_thread(fs2, mp2, ignore=True)
+    assert code == 0 and reports == [(True, "")]
+
+
+def test_missing_permissions_file_is_not_an_error(tmp_path, mock):
+    from internxt_fuse.api import InternxtAPI
+    from internxt_fuse.fs import InternxtFS
+
+    mp = tmp_path / "m"
+    mp.mkdir()
+    fs = InternxtFS(InternxtAPI(mock.creds, save_path=None, transport=mock.transport), cache_dir=str(tmp_path))
+    code, reports = _serve_in_thread(fs, mp, ignore=False)
+    assert code == 0 and reports == [(True, "")]
