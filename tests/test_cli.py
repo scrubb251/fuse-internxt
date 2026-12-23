@@ -48,7 +48,7 @@ def test_mountpoint_must_be_a_directory(env, tmp_path):
 
 def test_help_lists_main_options(env):
     out = cli(env, "mount", "--help").stdout
-    for opt in ("--foreground", "--worm-dir", "--ignore-permission-errors", "--allow-other", "--log-file"):
+    for opt in ("--foreground", "--worm-retention", "--worm-exclude", "--ignore-permission-errors", "--allow-other", "--log-file"):
         assert opt in out
 
 
@@ -84,3 +84,9 @@ def test_background_mount_returns_0_and_unmount_stops_the_daemon(env, tmp_path):
             break
         time.sleep(0.1)
     assert str(mp) not in mounted_paths()
+
+
+def test_invalid_worm_retention_is_rejected_before_mounting(env, tmp_path):
+    (tmp_path / "m").mkdir()
+    r = cli(env, "mount", "--worm-retention", "2jahre", str(tmp_path / "m"))
+    assert r.returncode == 2 and "ungültige Dauer" in r.stderr
