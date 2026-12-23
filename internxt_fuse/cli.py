@@ -13,6 +13,14 @@ import trio
 
 from . import api
 from .fs import InternxtFS
+from .permissions import DEFAULT_RETENTION, parse_duration
+
+
+def _duration(text: str) -> float:
+    try:
+        return parse_duration(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
 
 
 def cmd_login(args) -> int:
@@ -77,7 +85,7 @@ async def serve(fs: InternxtFS, ignore_permission_errors: bool, report) -> int:
         nursery.start_soon(pyfuse3.main)
         await fs.wait_ready()
         if fs.startup_error is not None:
-            report(False, f"WORM-Einrichtung fehlgeschlagen: {fs.startup_error}")
+            report(False, f"Ungültige Option: {fs.startup_error}")
             code = 1
             pyfuse3.terminate()
         elif fs.perm_error is not None and not ignore_permission_errors:
@@ -127,7 +135,8 @@ def cmd_mount(args) -> int:
     client = None
     try:
         client = api.InternxtAPI(creds)
-        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_dirs=args.worm_dir)
+        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_retention=args.worm_retention,
+                        worm_exclude=args.worm_exclude)
         opts = set(pyfuse3.default_options)
         opts.add("fsname=internxt")
         opts.add("default_permissions")  # kernel enforces the modes/owners kept by the filesystem
@@ -167,10 +176,14 @@ def main(argv=None) -> None:
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")
-    m.add_argument("--worm-dir", action="append", default=[], metavar="PFAD",
-                   help="Drive-Ordner (z. B. /Archiv) als WORM-Ordner festlegen, wiederholbar. Dort wird eine Datei "
-                        "endgültig gesperrt, sobald niemand mehr Schreibrechte hat (chmod a-w). Die Festlegung wird in "
-                        "der Rechte-Datei gespeichert und lässt sich über dieses Modul nicht wieder entfernen.")
+    m.add_argument("--worm-retention", default=DEFAULT_RETENTION, type=_duration, metavar="DAUER",
+                   help="WORM: Dauer, für die eine Datei gesperrt bleibt, sobald niemand mehr Schreibrechte hat "
+                        "(chmod a-w). Zahl + s, min, h, d, w oder y (y = 365 Tage), Standard 2y; 0 schaltet WORM aus. "
+                        "Das Ablaufdatum wird beim Sperren festgeschrieben.")
+    m.add_argument("--worm-exclude", action="append", default=[], metavar="PFAD",
+                   help="Drive-Ordner (z. B. /Projekte/git), in dem keine neuen WORM-Sperren entstehen; wiederholbar, "
+                        "schließt Unterordner ein, gilt nur für diesen Mount. Bereits gesperrte Dateien bleiben bis zum "
+                        "Ablauf gesperrt.")
     m.add_argument("--ignore-permission-errors", action="store_true",
                    help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (dann nur lesend)")
     m.add_argument("--allow-other", action="store_true")

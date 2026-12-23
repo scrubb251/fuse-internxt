@@ -84,11 +84,14 @@ class InternxtFS(pyfuse3.Operations):
     enable_writeback_cache = False
 
     def __init__(self, api, cache_dir: str | None = None, dir_ttl: float = 30.0,
-                 worm_dirs: list[str] | None = None):
+                 worm_retention: float = 2 * 365 * 86400, worm_exclude: list[str] | None = None):
         super().__init__()
         self.api = api
-        self.worm_paths = worm_dirs or []
-        self.startup_error: Exception | None = None  # e.g. a --worm-dir that does not exist
+        self.worm_exclude_paths = worm_exclude or []  # folders (with subfolders) where no NEW locks are created
+        self.worm_excluded: set[str] = set()  # their uuids, resolved at startup; per mount, not persisted
+        self.startup_error: Exception | None = None
+        self.worm_retention = worm_retention  # seconds a file stays locked; 0 switches WORM off
+        self.now = time.time  # replaceable clock (tests)
         self.readonly = False  # set when the permissions (and thus WORM flags) could not be loaded
         self.dir_ttl = dir_ttl
         self.cache_dir = cache_dir or tempfile.mkdtemp(prefix="internxt-fuse-")
@@ -216,15 +219,12 @@ class InternxtFS(pyfuse3.Operations):
             # Without the permissions file the WORM flags are unknown, so nothing may be changed.
             self.readonly = True
             log.warning("permissions file not loaded: mount is READ-ONLY")
-            if self.worm_paths:
-                log.warning("ignoring --worm-dir because the permissions file is not loaded")
-        elif self.worm_paths:
+        elif self.worm_exclude_paths:
             try:
-                for path in self.worm_paths:
-                    self.perms.add_worm_dir((await self._resolve_dir(path)).uuid)
-                await self.flush_permissions(strict=True)
+                for path in self.worm_exclude_paths:
+                    self.worm_excluded.add((await self._resolve_dir(path)).uuid)
             except Exception as e:
-                log.exception("could not set up WORM folders")
+                log.exception("could not resolve --worm-exclude")
                 self.startup_error = e
         self._perms_ready.set()
         await self._perm_flusher()
@@ -233,13 +233,25 @@ class InternxtFS(pyfuse3.Operations):
         node = self.nodes[pyfuse3.ROOT_INODE]
         parts = [p for p in path.split("/") if p]
         if not parts:
-            raise ValueError("--worm-dir darf nicht der Wurzelordner sein")
+            raise ValueError("--worm-exclude darf nicht der Wurzelordner sein (WORM ganz abschalten: --worm-retention 0)")
         for part in parts:
             ino = (await self._children(node)).get(part)
             if ino is None or self.nodes[ino].kind != "dir":
-                raise ValueError(f"WORM-Ordner {path!r} existiert nicht im Drive")
+                raise ValueError(f"Ausnahmeordner {path!r} existiert nicht im Drive")
             node = self.nodes[ino]
         return node
+
+    def _worm_applies(self, n: Node) -> bool:
+        """New locks are created unless WORM is off or n lies in an excluded folder (existing locks always hold)."""
+        if self.worm_retention <= 0:
+            return False
+        cur = n
+        while True:
+            if cur.uuid is not None and cur.uuid in self.worm_excluded:
+                return False
+            if cur.inode == pyfuse3.ROOT_INODE:
+                return True
+            cur = self.nodes[cur.parent]
 
     # ------------------------------------------------------------------ WORM
 
@@ -248,21 +260,11 @@ class InternxtFS(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.EROFS)
 
     def _is_locked(self, n: Node) -> bool:
-        return n.uuid is not None and n.uuid in self.perms.locked
+        return self.perms.is_locked(n.uuid, self.now())
 
     def _deny_locked(self, n: Node) -> None:
         if self._is_locked(n):
             raise pyfuse3.FUSEError(errno.EPERM)
-
-    def _in_worm(self, n: Node) -> bool:
-        """True if n is, or lies below, a WORM folder."""
-        cur = n
-        while True:
-            if cur.uuid is not None and cur.uuid in self.perms.worm_dirs:
-                return True
-            if cur.inode == pyfuse3.ROOT_INODE:
-                return False
-            cur = self.nodes[cur.parent]
 
     async def _dir_has_locked(self, d: Node) -> bool:
         for ino in (await self._children(d)).values():
@@ -272,18 +274,18 @@ class InternxtFS(pyfuse3.Operations):
         return False
 
     async def _maybe_lock(self, n: Node) -> None:
-        """Lock a file in a WORM folder once nobody has write permission. Saved before returning."""
-        if n.kind != "file" or n.uuid is None or self._is_locked(n) or self._is_meta(n):
+        """Lock a file once nobody has write permission any more. Saved before returning."""
+        if n.kind != "file" or n.uuid is None or self._is_locked(n) or self._is_meta(n) or not self._worm_applies(n):
             return
-        if not self._in_worm(n) or self._perm(n)[0] & 0o222:
+        if self._perm(n)[0] & 0o222:
             return
-        self.perms.lock(n.uuid)
+        self.perms.lock(n.uuid, self.now(), self.worm_retention)
         try:
             await self.flush_permissions(strict=True)
         except Exception:
             self.perms.unlock(n.uuid)
             raise pyfuse3.FUSEError(errno.EIO)
-        log.info("locked %s (WORM)", n.name)
+        log.info("locked %s until %s (WORM)", n.name, self.perms.locked[n.uuid][1])
 
     async def wait_ready(self) -> None:
         """Wait until the permission file has been loaded (check `perm_error` afterwards)."""
@@ -323,6 +325,7 @@ class InternxtFS(pyfuse3.Operations):
             if not self.perms.dirty:
                 return
             self.perms.dirty = False
+            self.perms.prune(self.now())
             raw = self.perms.dumps()
             fd, path = tempfile.mkstemp(dir=self.cache_dir)
             try:
@@ -388,7 +391,7 @@ class InternxtFS(pyfuse3.Operations):
             if fields.update_mode and n.kind == "file":
                 try:
                     of = self.open_files.get(n.inode)
-                    if of and of.dirty and self._in_worm(n) and not mode & 0o222:
+                    if of and of.dirty and not mode & 0o222 and self._worm_applies(n):
                         await self._commit(of)  # lock only after the data is safely stored
                     await self._maybe_lock(n)
                 except BaseException:
@@ -470,8 +473,6 @@ class InternxtFS(pyfuse3.Operations):
         n = await self._child(parent_inode, name)
         self._deny_meta(n)
         self._deny_locked(n)
-        if n.uuid in self.perms.worm_dirs:
-            raise pyfuse3.FUSEError(errno.EPERM)
         if kind == "dir":
             if n.kind != "dir":
                 raise pyfuse3.FUSEError(errno.ENOTDIR)
@@ -508,9 +509,7 @@ class InternxtFS(pyfuse3.Operations):
         self._check_writable()
         self._deny_meta(n)
         self._deny_locked(n)
-        if n.uuid in self.perms.worm_dirs:
-            raise pyfuse3.FUSEError(errno.EPERM)
-        if n.kind == "dir" and self._in_worm(n) and await self._dir_has_locked(n):
+        if n.kind == "dir" and self.perms.has_active_locks(self.now()) and await self._dir_has_locked(n):
             raise pyfuse3.FUSEError(errno.EPERM)
         if old_parent != new_parent or sname != n.name:
             if new_parent == pyfuse3.ROOT_INODE and sname == META_NAME:
@@ -532,8 +531,6 @@ class InternxtFS(pyfuse3.Operations):
         src_dir.children.pop(n.name, None)
         n.name, n.parent = sname, dst_dir.inode
         dst_kids[sname] = n.inode
-        if old_parent != new_parent:
-            await self._maybe_lock(n)  # a read-only file moved into a WORM folder gets locked
 
     # ------------------------------------------------------------- file I/O
 
@@ -653,7 +650,7 @@ class InternxtFS(pyfuse3.Operations):
                 raise _err(e)
             n.size, n.file_id, n.mtime = size, file_id, time.time()
             of.dirty = False
-        await self._maybe_lock(n)  # created/written read-only inside a WORM folder: now final
+        await self._maybe_lock(n)  # created/written read-only: now final
 
     async def flush(self, fh):
         of = self.open_files.get(fh)

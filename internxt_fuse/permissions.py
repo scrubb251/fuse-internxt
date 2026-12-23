@@ -7,11 +7,11 @@ survive renames and moves, and only deviations from the defaults are stored.
 
     {"version": 2,
      "entries":  {"<uuid>": {"mode": "0600", "uid": 1000, "gid": 1000}},
-     "worm_dirs": ["<folder uuid>"],
-     "locked":   {"<file uuid>": {"at": "2026-12-23T12:00:00Z"}}}
+     "locked":   {"<file uuid>": {"at": "2026-12-23T12:00:00Z", "until": "2028-12-22T12:00:00Z"}}}
 
-`worm_dirs` are folders in which a file becomes write-once ("locked") as soon as nobody has
-write permission any more; `locked` records the files that reached that state and when.
+WORM: a file becomes write-once ("locked") as soon as nobody has write permission any more.
+`locked` records when that happened and until when the lock lasts; the end date is fixed at
+locking time. After `until` the file is an ordinary read-only file again.
 Version 1 files (without WORM data) are still read; version 2 is written so that older
 modules, which would drop the WORM data, refuse to load it.
 
@@ -20,7 +20,9 @@ uid/gid are numeric and therefore only meaningful on machines that use the same 
 
 from __future__ import annotations
 
+import calendar
 import json
+import re
 import stat
 import time
 
@@ -31,13 +33,34 @@ DEFAULT_FILE_MODE = 0o644
 
 Perm = tuple[int, int, int]  # (mode & 0o7777, uid, gid)
 
+DEFAULT_RETENTION = "2y"
+_UNITS = {"s": 1, "min": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "y": 365 * 86400}
+
+
+def parse_duration(text: str) -> float:
+    """'2y', '18mo' is not supported; accepted: <number><s|min|h|d|w|y> (y = 365 days) or '0' (WORM off)."""
+    t = text.strip().lower()
+    if t == "0":
+        return 0.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|min|h|d|w|y)", t)
+    if not m or float(m.group(1)) <= 0:
+        raise ValueError(f"ungültige Dauer {text!r} (erlaubt: Zahl + s, min, h, d, w oder y, z. B. 2y, 90d; 0 = WORM aus)")
+    return float(m.group(1)) * _UNITS[m.group(2)]
+
+
+def to_iso(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def from_iso(text: str) -> float:
+    return float(calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")))
+
 
 class PermissionStore:
     def __init__(self, default_uid: int, default_gid: int):
         self.default_uid, self.default_gid = default_uid, default_gid
         self.entries: dict[str, Perm] = {}
-        self.worm_dirs: set[str] = set()
-        self.locked: dict[str, str] = {}  # file uuid -> ISO time of locking
+        self.locked: dict[str, tuple[str, str]] = {}  # file uuid -> (locked at, locked until), ISO UTC
         self.dirty = False
         self.loaded_ok = True  # False: loading failed, never overwrite the remote file
 
@@ -61,23 +84,31 @@ class PermissionStore:
         if self.entries.pop(uuid, None) is not None:
             self.dirty = True
 
-    def add_worm_dir(self, uuid: str) -> None:
-        if uuid not in self.worm_dirs:
-            self.worm_dirs.add(uuid)
-            self.dirty = True
-
-    def lock(self, uuid: str) -> None:
-        self.locked[uuid] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    def lock(self, uuid: str, now: float, retention: float) -> None:
+        self.locked[uuid] = (to_iso(now), to_iso(now + retention))
         self.dirty = True
 
     def unlock(self, uuid: str) -> None:
         """Only used to roll back a lock that could not be saved."""
         self.locked.pop(uuid, None)
 
+    def is_locked(self, uuid: str | None, now: float) -> bool:
+        entry = self.locked.get(uuid) if uuid else None
+        return entry is not None and now < from_iso(entry[1])
+
+    def has_active_locks(self, now: float) -> bool:
+        return any(now < from_iso(until) for _, until in self.locked.values())
+
+    def prune(self, now: float) -> None:
+        """Forget expired locks (they are ordinary read-only files again)."""
+        for uuid in [u for u, (_, until) in self.locked.items() if now >= from_iso(until)]:
+            del self.locked[uuid]
+
     def dumps(self) -> bytes:
         entries = {u: {"mode": f"{m:04o}", "uid": uid, "gid": gid} for u, (m, uid, gid) in sorted(self.entries.items())}
-        return json.dumps({"version": 2, "entries": entries, "worm_dirs": sorted(self.worm_dirs),
-                           "locked": {u: {"at": at} for u, at in sorted(self.locked.items())}}, indent=1).encode()
+        return json.dumps({"version": 2, "entries": entries,
+                           "locked": {u: {"at": at, "until": until} for u, (at, until) in sorted(self.locked.items())}},
+                          indent=1).encode()
 
     def loads(self, raw: bytes) -> None:
         data = json.loads(raw)
@@ -85,6 +116,7 @@ class PermissionStore:
             raise ValueError(f"unsupported permissions file version {data.get('version')!r}")
         self.entries = {u: (int(e["mode"], 8) & 0o7777, int(e["uid"]), int(e["gid"]))
                         for u, e in data["entries"].items()}
-        self.worm_dirs = set(data.get("worm_dirs", []))
-        self.locked = {u: str(e.get("at", "")) for u, e in data.get("locked", {}).items()}
+        self.locked = {u: (str(e["at"]), str(e["until"])) for u, e in data.get("locked", {}).items()}
+        for at, until in self.locked.values():
+            from_iso(at), from_iso(until)  # validate: raises ValueError on malformed dates
         self.dirty = False
