@@ -38,15 +38,30 @@ Das Passwort selbst wird nicht gespeichert.
 | WORM | **Nur mit `mount --worm`** (ohne die Option entstehen keine neuen Sperren; bestehende gelten bis zu ihrem Ablauf weiter). Dann gilt es im ganzen Drive: Eine Datei wird **für eine feste Dauer gesperrt**, sobald niemand mehr Schreibrechte hat (`chmod a-w`/`444`, oder Anlegen mit Modus 0444 und Schließen). Die Dauer gibt `--worm-retention` an (`2y` Standard; Zahl + `s`, `min`, `h`, `d`, `w`, `y` mit y = 365 Tage). `--worm-retention` und `--worm-exclude` ohne `--worm` brechen den Mount mit einer Fehlermeldung ab. Gesperrte Dateien lassen sich über das Modul nicht schreiben, kürzen, löschen, umbenennen, ersetzen oder in Rechten/Zeiten ändern, auch nicht als root und nicht mit `chmod u+w`; Ordner mit gesperrten Dateien lassen sich nicht umbenennen oder verschieben. Sperre und Ablaufdatum (`locked`: `at`, `until`, UTC) stehen in der Rechte-Datei und werden gespeichert, bevor `chmod` Erfolg meldet (sonst `EIO`, keine Sperre). Das Ablaufdatum steht beim Sperren fest; eine andere Dauer bei einem späteren Mount ändert bestehende Sperren nicht. Nach Ablauf ist die Datei eine normale schreibgeschützte Datei (freigeben mit `chmod`, löschbar). `--worm-exclude /Ordner` (wiederholbar, inkl. Unterordner, nur für diesen Mount) verhindert **neue** Sperren dort, z. B. für Git-Repositories (Git legt schreibgeschützte Objekte an); bereits gesperrte Dateien bleiben bis zum Ablauf gesperrt. Schon vorher schreibgeschützte Dateien werden nicht rückwirkend gesperrt, sondern erst bei erneutem `chmod`. **Grenzen:** Der Schutz gilt nur in diesem Modul; über die Internxt-Web-App oder andere Clients lassen sich Dateien und Rechte-Datei weiter ändern. Das Ablaufdatum wird mit der Uhr des Clients geprüft. |
 | Löschen | verschiebt in den Papierkorb (`POST /storage/trash/add`), nicht endgültig |
 
-## Getestet
+## Tests
 
-* `tests/test_crypto.py` + Gegenprobe mit Node.js und dem Originalcode aus `internxt/cli`/`inxt-js`:
-  CryptoJS-AES, Dateischlüssel, AES-CTR (inkl. Offsets und Zähler-Überlauf), Shard-Hash, PBKDF2 → identisch.
-* `tests/test_worm.py`: Sperre per chmod/Anlegen, Durchsetzung auch als root, Ablauf, feste Frist über Remounts, Ausnahmeordner, Ordnerregeln, Rollback bei Speicherfehler, Dauer-Parser.
-* `tests/test_permissions.py`: chmod/Umask/Persistenz/Remount, Rechte folgen Rename/Move, Rechte-Datei schreibgeschützt, Kernel-Durchsetzung für einen anderen Nutzer.
-* `tests/test_mount.py`: echter Kernel-FUSE-Mount gegen ein In-Memory-Mock der Internxt-API
-  (prüft Bearer-/Basic-Auth, Shard-Hash, Paginierung): Schreiben/Lesen, mkdir/rmdir, rename, move,
-  Append/Truncate/Überschreiben, leere Dateien, Unicode, Random-Access-Reads, statfs.
+```bash
+./run_tests.sh            # oder: make test
+```
+
+Ein Kommando startet alle Testdateien nacheinander (pyfuse3 unterstützt nur einen Mount pro Prozess), legt beim
+ersten Lauf `.venv` an, installiert Abhängigkeiten und gibt am Ende eine Zusammenfassung aus; Exit-Code 1 bei
+Fehlern. Einzelne Dateien: `./run_tests.sh tests/test_worm.py`, zusätzliche pytest-Optionen über `PYTEST_ARGS="-x -k chmod"`.
+Voraussetzung für die FUSE-Tests: `fuse3`, `libfuse3-dev`, `/dev/fuse` (sonst werden sie übersprungen).
+
+| Datei | Prüft |
+|---|---|
+| `test_crypto.py` | Known-Answer-Tests der Krypto (Werte aus dem Original-JavaScript) |
+| `test_crypto_crosscheck.py` | Vergleich mit dem Originalcode aus `internxt/cli`/`inxt-js` unter Node.js (braucht `node`+`npm`, wird automatisch installiert) |
+| `test_login.py` | Login, 2FA, falsches Passwort, Zugangsdatei (0600), Token-Refresh |
+| `test_api.py` | Upload/Download (einfach, multipart, leer), Range-Reads, Hash-Prüfung, Ordner-/Dateieinträge |
+| `test_mount.py` | echter FUSE-Mount gegen Mock: Schreiben/Lesen, mkdir, rename, move, Truncate, statfs, Unicode |
+| `test_permissions.py` | chmod/umask, Persistenz, schreibgeschützte Rechte-Datei, Kernel-Durchsetzung, Ladefehler |
+| `test_worm.py` | WORM: Sperre per chmod/Anlegen, Durchsetzung auch als root, Ablauf, feste Frist über Remounts, Ausnahmeordner, Dauer-Parser |
+| `test_cli.py` | echte Prozesse: Hintergrund-Mount mit Exit-Code 0, Abbruch mit 1, Aushängen |
+| `live/test_live.py` | **optional** gegen einen echten Account (`INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); bisher nicht gegen einen echten Account gelaufen |
+
+Die Mock-API (`tests/mock_internxt.py`) prüft wie der echte Server Bearer-/Basic-Auth, Shard-Hashes und Multipart-ETags.
 
 ## Bekannte Lücken / nächste Schritte
 

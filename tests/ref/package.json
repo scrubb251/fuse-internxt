@@ -1,0 +1,6 @@
+{
+  "name": "internxt-fuse-reference",
+  "private": true,
+  "description": "Reference crypto taken from internxt/cli and internxt/inxt-js, used to cross-check the Python port",
+  "dependencies": { "bip39": "3.1.0" }
+}

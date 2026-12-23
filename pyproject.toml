@@ -19,3 +19,7 @@ internxt-fuse = "internxt_fuse.cli:main"
 
 [tool.setuptools]
 packages = ["internxt_fuse"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

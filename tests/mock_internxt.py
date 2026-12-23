@@ -40,6 +40,10 @@ class MockInternxt:
         self.blobs: dict[str, dict] = {}  # fileId -> {index, data}
         self.pending: dict[str, bytes] = {}  # upload uuid -> ciphertext
         self.calls: list[str] = []
+        self.password = "correct horse"  # for the login endpoints
+        self.tfa_code: str | None = None  # set to require 2FA
+        self.tokens = {creds.token}  # bearer tokens the server accepts
+        self.fail_uploads = False
         self.transport = httpx.MockTransport(self.handle)
 
     # ---------------------------------------------------------- helpers
@@ -83,17 +87,42 @@ class MockInternxt:
             if req.headers.get("authorization") != exp:
                 return httpx.Response(401)
             return self._network(m, path[len("/network"):], req, body)
+        if path.startswith("/drive/auth/"):
+            return self._auth(path[len("/drive"):], body)
         if path.startswith("/drive/"):
-            if req.headers.get("authorization") != f"Bearer {self.creds.token}":
+            if req.headers.get("authorization", "").removeprefix("Bearer ") not in self.tokens:
                 return httpx.Response(401)
             return self._drive(m, path[len("/drive"):], req, body)
+        return httpx.Response(404)
+
+    def _auth(self, path, body):
+        salt = "00ff" * 8  # server side salt (hex)
+        if path == "/auth/login":
+            return httpx.Response(200, json={"sKey": crypto.encrypt_text(salt), "tfa": self.tfa_code is not None,
+                                             "hasKeys": True})
+        if path == "/auth/cli/login/access":
+            expected = crypto.encrypt_password_hash(self.password, crypto.encrypt_text(salt))
+            sent = crypto.decrypt_text(body["password"])
+            if body["email"] != self.creds.email or sent != crypto.decrypt_text(expected):
+                return httpx.Response(401, json={"message": "Wrong login credentials"})
+            if self.tfa_code is not None and body.get("tfa") != self.tfa_code:
+                return httpx.Response(401, json={"message": "Wrong 2-factor auth code"})
+            c = self.creds
+            self.tokens.add("login-token")
+            return httpx.Response(200, json={"newToken": "login-token", "user": {
+                "email": c.email, "userId": c.user_id, "bridgeUser": c.bridge_user, "bucket": c.bucket,
+                "rootFolderId": c.root_folder_uuid,
+                "mnemonic": crypto.encrypt_text_with_key(MNEMONIC, self.password)}})
         return httpx.Response(404)
 
     def _storage(self, req):
         key = req.url.path.strip("/")
         if req.method == "PUT":
-            self.pending[key] = req.read()
-            return httpx.Response(200)
+            if self.fail_uploads:
+                return httpx.Response(500)
+            data = req.read()
+            self.pending[key] = data
+            return httpx.Response(200, headers={"ETag": '"' + hashlib.md5(data).hexdigest() + '"'})
         data = self.blobs[key]["data"]
         rng = req.headers.get("range")
         if rng:
@@ -104,11 +133,27 @@ class MockInternxt:
     def _network(self, m, path, req, body):
         if m == "POST" and path.endswith("/files/start"):
             u = str(uuidlib.uuid4())
+            n = int(req.url.params.get("multiparts", 1))
+            if n > 1:
+                return httpx.Response(200, json={"uploads": [{
+                    "index": 0, "uuid": u, "url": None, "UploadId": "upload-" + u,
+                    "urls": [f"https://storage.mock/{u}/{i}" for i in range(1, n + 1)]}]})
             return httpx.Response(200, json={"uploads": [{"index": 0, "uuid": u,
                                                           "url": f"https://storage.mock/{u}", "urls": None}]})
         if m == "POST" and path.endswith("/files/finish"):
             shard = body["shards"][0]
-            data = self.pending.pop(shard["uuid"])
+            if shard.get("parts"):
+                if shard.get("UploadId") != "upload-" + shard["uuid"]:
+                    return httpx.Response(400, json={"error": "bad UploadId"})
+                chunks = []
+                for part in sorted(shard["parts"], key=lambda p: p["PartNumber"]):
+                    chunk = self.pending.pop(f"{shard['uuid']}/{part['PartNumber']}")
+                    if part["ETag"].strip('"') != hashlib.md5(chunk).hexdigest():
+                        return httpx.Response(400, json={"error": "etag mismatch"})
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+            else:
+                data = self.pending.pop(shard["uuid"])
             if crypto.shard_hash(hashlib.sha256(data).digest()) != shard["hash"]:
                 return httpx.Response(400, json={"error": "hash mismatch"})
             fid = uuidlib.uuid4().hex[:24]
@@ -169,6 +214,10 @@ class MockInternxt:
             else:
                 return httpx.Response(405)
             return httpx.Response(200, json=item)
+        if m == "GET" and path == "/users/cli/refresh":
+            tok = f"refreshed-{len(self.tokens)}"
+            self.tokens.add(tok)
+            return httpx.Response(200, json={"newToken": tok})
         if path == "/users/usage":
             return httpx.Response(200, json={"total": sum(len(b["data"]) for b in self.blobs.values())})
         if path == "/users/limit":
