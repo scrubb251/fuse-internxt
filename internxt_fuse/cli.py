@@ -99,7 +99,7 @@ def cmd_mount(args) -> int:
         fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl)
         opts = set(pyfuse3.default_options)
         opts.add("fsname=internxt")
-        opts.discard("default_permissions")
+        opts.add("default_permissions")  # kernel enforces the modes/owners kept by the filesystem
         if args.allow_other:
             opts.add("allow_other")
         if args.debug_fuse:
@@ -115,6 +115,7 @@ def cmd_mount(args) -> int:
         pass
     finally:
         pyfuse3.close(unmount=True)
+        trio.run(fs.flush_permissions)
         trio.run(client.aclose)
     return 0
 

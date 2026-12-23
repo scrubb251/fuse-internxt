@@ -25,6 +25,7 @@ import pyfuse3
 import trio
 
 from .api import InternxtError, join_name
+from .permissions import META_MODE, META_NAME, PermissionStore, Perm
 
 log = logging.getLogger("internxt_fuse")
 
@@ -43,6 +44,7 @@ class Node:
     file_id: str | None = None
     children: dict[str, int] | None = None
     listed_at: float = 0.0
+    local_perm: Perm | None = None  # for files not uploaded yet (no uuid)
 
 
 @dataclass
@@ -87,6 +89,11 @@ class InternxtFS(pyfuse3.Operations):
         self.dir_ttl = dir_ttl
         self.cache_dir = cache_dir or tempfile.mkdtemp(prefix="internxt-fuse-")
         self.uid, self.gid = os.getuid(), os.getgid()
+        self.perms = PermissionStore(self.uid, self.gid)
+        self._perm_changed_at = 0.0
+        self._perm_lock = trio.Lock()
+        self._perms_ready = trio.Event()
+        self._meta: dict = {}  # uuid / file_id of the permissions file in the Drive
         root = Node(pyfuse3.ROOT_INODE, "dir", "", pyfuse3.ROOT_INODE, api.root_uuid, mtime=time.time())
         self.nodes: dict[int, Node] = {root.inode: root}
         self.by_uuid: dict[str, int] = {api.root_uuid: root.inode}
@@ -147,13 +154,16 @@ class InternxtFS(pyfuse3.Operations):
         a.st_ino = n.inode
         a.generation = 0
         a.entry_timeout = a.attr_timeout = 5
+        mode, uid, gid = self._perm(n)
         if n.kind == "dir":
-            a.st_mode, a.st_nlink, a.st_size = stat.S_IFDIR | 0o755, 2, 4096
+            a.st_mode, a.st_nlink, a.st_size = stat.S_IFDIR | mode, 2, 4096
         else:
             of = self.open_files.get(n.inode)
             size = os.path.getsize(of.path) if of and of.path else n.size
-            a.st_mode, a.st_nlink, a.st_size = stat.S_IFREG | 0o644, 1, size
-        a.st_uid, a.st_gid = self.uid, self.gid
+            a.st_mode, a.st_nlink, a.st_size = stat.S_IFREG | mode, 1, size
+            if self._is_meta(n):
+                a.st_mode = META_MODE
+        a.st_uid, a.st_gid = uid, gid
         a.st_blksize = 512 * 1024
         a.st_blocks = (a.st_size + 511) // 512
         ns = int(n.mtime * 1e9)
@@ -167,16 +177,124 @@ class InternxtFS(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.ENOENT)
         return self.nodes[ino]
 
+    # ---------------------------------------------------------- permissions
+
+    def _is_meta(self, n: Node) -> bool:
+        return n.parent == pyfuse3.ROOT_INODE and n.name == META_NAME and n.kind == "file"
+
+    def _deny_meta(self, n: Node) -> None:
+        if self._is_meta(n):
+            raise pyfuse3.FUSEError(errno.EACCES)
+
+    def _perm(self, n: Node) -> Perm:
+        return self.perms.get(n.uuid, n.kind, n.local_perm)
+
+    def _set_perm(self, n: Node, perm: Perm) -> None:
+        if n.uuid is None:
+            n.local_perm = perm
+            return
+        self.perms.set(n.uuid, n.kind, perm)
+        self._perm_changed_at = time.monotonic()
+
+    def _initial_perm(self, n: Node, mode: int, ctx) -> None:
+        """Owner and mode of a newly created item (umask applied)."""
+        mode = mode & ~getattr(ctx, "umask", 0o022) & 0o7777
+        self._set_perm(n, (mode, ctx.uid, ctx.gid))
+
+    def init(self):
+        # pyfuse3 calls this synchronously inside the trio loop, before requests are served.
+        trio.lowlevel.spawn_system_task(self._startup)
+
+    async def _startup(self) -> None:
+        await self._load_permissions()
+        self._perms_ready.set()
+        await self._perm_flusher()
+
+    async def _ready(self) -> None:
+        """Requests wait until the permission file has been loaded."""
+        await self._perms_ready.wait()
+
+    async def _load_permissions(self) -> None:
+        root = self.nodes[pyfuse3.ROOT_INODE]
+        try:
+            kids = await self._children(root)
+            ino = kids.get(META_NAME)
+            if ino is None:
+                return
+            n = self.nodes[ino]
+            self._meta = {"uuid": n.uuid, "file_id": n.file_id}
+            raw = b"".join([c async for c in self.api.download(n.file_id)]) if n.file_id else b""
+            if raw.strip():
+                self.perms.loads(raw)
+            log.info("loaded %d permission entries", len(self.perms.entries))
+        except Exception:
+            log.exception("could not load %s; permissions stay at defaults and will NOT be saved", META_NAME)
+            self.perms.loaded_ok = False
+
+    async def flush_permissions(self) -> None:
+        if not self.perms.dirty:
+            return
+        if not self.perms.loaded_ok:
+            return
+        async with self._perm_lock:
+            if not self.perms.dirty:
+                return
+            self.perms.dirty = False
+            raw = self.perms.dumps()
+            fd, path = tempfile.mkstemp(dir=self.cache_dir)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                file_id = await self.api.upload(path)
+                root = self.nodes[pyfuse3.ROOT_INODE]
+                try:
+                    if self._meta.get("uuid"):
+                        await self.api.replace_file(self._meta["uuid"], file_id, len(raw))
+                    else:
+                        raise InternxtError("no meta file yet", 404)
+                except InternxtError as e:
+                    if e.status != 404:
+                        raise
+                    item = await self.api.create_file_entry(root.uuid, META_NAME, len(raw), file_id)
+                    self._meta["uuid"] = item["uuid"]
+                self._meta["file_id"] = file_id
+                root.listed_at = 0.0  # pick the new file up on next listing
+            except Exception:
+                self.perms.dirty = True
+                log.exception("could not save permissions, will retry")
+            finally:
+                os.unlink(path)
+
+    async def _perm_flusher(self) -> None:
+        while True:
+            await trio.sleep(1)
+            if self.perms.dirty and time.monotonic() - self._perm_changed_at >= 2:
+                await self.flush_permissions()
+
     # ------------------------------------------------------------- metadata
 
     async def lookup(self, parent_inode, name, ctx=None):
+        await self._ready()
         return self._attr(await self._child(parent_inode, name))
 
     async def getattr(self, inode, ctx=None):
+        await self._ready()
         return self._attr(self._node(inode))
 
     async def setattr(self, inode, attr, fields, fh, ctx):
+        await self._ready()
         n = self._node(inode)
+        if fields.update_size or fields.update_mode or fields.update_uid or fields.update_gid:
+            self._deny_meta(n)
+        if fields.update_mode or fields.update_uid or fields.update_gid:
+            mode, uid, gid = self._perm(n)
+            if fields.update_mode:
+                mode = attr.st_mode & 0o7777
+            if fields.update_uid:
+                uid = attr.st_uid
+            if fields.update_gid:
+                gid = attr.st_gid
+            self._set_perm(n, (mode, uid, gid))
         if fields.update_size:
             if n.kind == "dir":
                 raise pyfuse3.FUSEError(errno.EISDIR)
@@ -209,6 +327,7 @@ class InternxtFS(pyfuse3.Operations):
         return s
 
     async def opendir(self, inode, ctx):
+        await self._ready()
         kids = await self._children(self._node(inode))
         dh, self.next_dh = self.next_dh, self.next_dh + 1
         self.dir_handles[dh] = sorted(kids.items())
@@ -229,6 +348,7 @@ class InternxtFS(pyfuse3.Operations):
     # ------------------------------------------------------------ mutations
 
     async def mkdir(self, parent_inode, name, mode, ctx):
+        await self._ready()
         parent = self._node(parent_inode)
         kids = await self._children(parent)
         sname = os.fsdecode(name)
@@ -239,6 +359,7 @@ class InternxtFS(pyfuse3.Operations):
         except Exception as e:
             raise _err(e)
         n = self._upsert(parent, "dir", sname, item["uuid"], item)
+        self._initial_perm(n, mode, ctx)
         n.children, n.listed_at = {}, time.monotonic()
         kids[sname] = n.inode
         return self._attr(n)
@@ -246,6 +367,7 @@ class InternxtFS(pyfuse3.Operations):
     async def _remove(self, parent_inode, name, kind):
         parent = self._node(parent_inode)
         n = await self._child(parent_inode, name)
+        self._deny_meta(n)
         if kind == "dir":
             if n.kind != "dir":
                 raise pyfuse3.FUSEError(errno.ENOTDIR)
@@ -259,6 +381,7 @@ class InternxtFS(pyfuse3.Operations):
             except Exception as e:
                 raise _err(e)
             self.by_uuid.pop(n.uuid, None)
+            self.perms.discard(n.uuid)
         parent.children.pop(n.name, None)
         if n.inode not in self.open_files:
             self.nodes.pop(n.inode, None)
@@ -278,6 +401,10 @@ class InternxtFS(pyfuse3.Operations):
         n = await self._child(old_parent, old_name)
         dst_kids = await self._children(dst_dir)
         sname = os.fsdecode(new_name)
+        self._deny_meta(n)
+        if old_parent != new_parent or sname != n.name:
+            if new_parent == pyfuse3.ROOT_INODE and sname == META_NAME:
+                raise pyfuse3.FUSEError(errno.EACCES)
         if sname in dst_kids and dst_kids[sname] != n.inode:
             target = self.nodes[dst_kids[sname]]
             if target.kind != n.kind:
@@ -323,9 +450,11 @@ class InternxtFS(pyfuse3.Operations):
         return of
 
     async def open(self, inode, flags, ctx):
+        await self._ready()
         n = self._node(inode)
         writable = flags & (os.O_WRONLY | os.O_RDWR)
         if writable:
+            self._deny_meta(n)
             of = await self._materialize(n, truncate=bool(flags & os.O_TRUNC))
         else:
             of = self._get_open(n)
@@ -335,14 +464,18 @@ class InternxtFS(pyfuse3.Operations):
         return fi
 
     async def create(self, parent_inode, name, mode, flags, ctx):
+        await self._ready()
         parent = self._node(parent_inode)
         kids = await self._children(parent)
         sname = os.fsdecode(name)
         if sname in kids:
             raise pyfuse3.FUSEError(errno.EEXIST)
+        if parent.inode == pyfuse3.ROOT_INODE and sname == META_NAME:
+            raise pyfuse3.FUSEError(errno.EACCES)
         ino, self.next_inode = self.next_inode, self.next_inode + 1
         n = self.nodes[ino] = Node(ino, "file", sname, parent.inode, None, mtime=time.time())
         kids[sname] = ino
+        self._initial_perm(n, mode, ctx)
         of = await self._materialize(n, truncate=True)
         of.refs += 1
         return pyfuse3.FileInfo(fh=ino), self._attr(n)
@@ -393,6 +526,9 @@ class InternxtFS(pyfuse3.Operations):
                     item = await self.api.create_file_entry(parent.uuid, n.name, size, file_id)
                     n.uuid = item["uuid"]
                     self.by_uuid[n.uuid] = n.inode
+                    if n.local_perm:
+                        self._set_perm(n, n.local_perm)
+                        n.local_perm = None
                 else:
                     await self.api.replace_file(n.uuid, file_id, size)
             except Exception as e:

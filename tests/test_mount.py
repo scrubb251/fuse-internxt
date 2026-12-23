@@ -2,45 +2,11 @@
 
 import os
 import shutil
-import threading
-import time
-
-import pyfuse3
 import pytest
-import trio
 
-from internxt_fuse.api import InternxtAPI
-from internxt_fuse.fs import InternxtFS
-from tests.mock_internxt import MockInternxt, make_creds
+from tests.conftest import needs_fuse
 
-pytestmark = pytest.mark.skipif(
-    not os.path.exists("/dev/fuse") or not os.access("/dev/fuse", os.R_OK | os.W_OK),
-    reason="/dev/fuse not available")
-
-
-@pytest.fixture()
-def mount(tmp_path):
-    creds = make_creds()
-    mock = MockInternxt(creds)
-    api = InternxtAPI(creds, save_path=None, transport=mock.transport)
-    mp = tmp_path / "mnt"
-    mp.mkdir()
-    fs = InternxtFS(api, cache_dir=str(tmp_path), dir_ttl=0)
-    opts = set(pyfuse3.default_options) | {"fsname=internxt-test"}
-    pyfuse3.init(fs, str(mp), opts)
-    box = {}
-
-    async def run():
-        box["token"] = trio.lowlevel.current_trio_token()
-        await pyfuse3.main()
-
-    t = threading.Thread(target=lambda: trio.run(run), daemon=True)
-    t.start()
-    time.sleep(0.3)
-    yield mp, mock
-    box["token"].run_sync_soon(pyfuse3.terminate)
-    t.join(5)
-    pyfuse3.close(unmount=True)
+pytestmark = needs_fuse
 
 
 def test_write_read_roundtrip_is_encrypted(mount):
