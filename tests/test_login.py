@@ -20,7 +20,6 @@ def patched_http(mock, monkeypatch):
     """Route the synchronous login helpers through the mock instead of the network."""
     real_client = httpx.Client
     monkeypatch.setattr(api.httpx, "Client", lambda **kw: real_client(transport=mock.transport, **kw))
-    monkeypatch.setattr(api.httpx, "post", lambda url, **kw: real_client(transport=mock.transport).post(url, **kw))
     return mock
 
 

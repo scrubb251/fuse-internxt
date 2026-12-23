@@ -15,6 +15,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import AsyncIterator
 
+import ipaddress
+from urllib.parse import urlsplit
+
 import httpx
 
 from . import crypto
@@ -77,9 +80,50 @@ def _headers(token: str | None = None) -> dict[str, str]:
     return h
 
 
+# --------------------------------------------------------------------------
+# Transport security: every request, including redirects and the storage URLs
+# handed out by the server, must use HTTPS. Plain HTTP is only accepted for
+# the local machine (tests, local mock servers).
+# --------------------------------------------------------------------------
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_url(url: str | httpx.URL) -> None:
+    """Raise InternxtError unless the URL is https:// (or http:// to localhost)."""
+    parts = urlsplit(str(url))
+    if parts.scheme == "https" or (parts.scheme == "http" and _is_loopback(parts.hostname or "")):
+        return
+    shown = f"{parts.scheme}://{parts.netloc}{parts.path}"  # no query string: it may carry signed tokens
+    raise InternxtError(f"Refusing to use insecure URL {shown!r}: HTTPS is required "
+                        "(plain HTTP is only allowed for localhost)")
+
+
+def _check_request(request: httpx.Request) -> None:
+    check_url(request.url)
+
+
+async def _check_request_async(request: httpx.Request) -> None:
+    check_url(request.url)
+
+
+def _sync_client(**kw) -> httpx.Client:
+    return httpx.Client(event_hooks={"request": [_check_request]}, **kw)
+
+
 def _check(r: httpx.Response, what: str) -> httpx.Response:
-    if r.status_code >= 400:
-        raise InternxtError(f"{what} failed: HTTP {r.status_code} {r.text[:300]}", r.status_code)
+    if r.status_code >= 300:  # 4xx/5xx, or a redirect that was not followed (login does not follow redirects)
+        try:
+            body = r.text[:300]
+        except httpx.ResponseNotRead:  # streamed response, body not loaded
+            body = ""
+        raise InternxtError(f"{what} failed: HTTP {r.status_code} {body}", r.status_code)
     return r
 
 
@@ -88,13 +132,16 @@ def _check(r: httpx.Response, what: str) -> httpx.Response:
 # --------------------------------------------------------------------------
 
 def needs_2fa(email: str) -> bool:
-    r = _check(httpx.post(f"{DRIVE_API}/auth/login", json={"email": email.lower()}, headers=_headers()), "login")
+    check_url(DRIVE_API)
+    with _sync_client(headers=_headers(), timeout=30) as c:
+        r = _check(c.post(f"{DRIVE_API}/auth/login", json={"email": email.lower()}), "login")
     return bool(r.json().get("tfa"))
 
 
 def login(email: str, password: str, tfa: str | None = None) -> Credentials:
     email = email.lower()
-    with httpx.Client(headers=_headers(), timeout=30) as c:
+    check_url(DRIVE_API)
+    with _sync_client(headers=_headers(), timeout=30) as c:
         details = _check(c.post(f"{DRIVE_API}/auth/login", json={"email": email}), "login").json()
         body = {"email": email, "password": crypto.encrypt_password_hash(password, details["sKey"])}
         if tfa:
@@ -119,11 +166,15 @@ def login(email: str, password: str, tfa: str | None = None) -> Credentials:
 class InternxtAPI:
     def __init__(self, creds: Credentials, save_path: Path | None = CREDENTIALS_FILE,
                  transport: httpx.AsyncBaseTransport | None = None):
+        check_url(DRIVE_API)
+        check_url(NETWORK_API)
         self.creds = creds
         self._save_path = save_path
         self._seed = crypto.mnemonic_to_seed(creds.mnemonic)
+        # TLS certificates are verified (httpx default, never disabled); the hook rejects any non-HTTPS
+        # request, also after a redirect and for the storage URLs returned by the server.
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=20), follow_redirects=True,
-                                       transport=transport)
+                                       transport=transport, event_hooks={"request": [_check_request_async]})
         self._bridge_auth = (creds.bridge_user, crypto.bridge_password(creds.user_id))
 
     async def aclose(self) -> None:

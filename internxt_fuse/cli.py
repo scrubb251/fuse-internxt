@@ -24,12 +24,17 @@ def _duration(text: str) -> float:
 
 
 def cmd_login(args) -> int:
-    email = args.email or input("Email: ")
-    password = getpass.getpass("Password: ")
-    tfa = None
-    if api.needs_2fa(email):
-        tfa = input("2FA-Code: ").strip()
-    creds = api.login(email, password, tfa)
+    try:
+        api.check_url(api.DRIVE_API)  # fail before asking for a password
+        email = args.email or input("Email: ")
+        password = getpass.getpass("Password: ")
+        tfa = None
+        if api.needs_2fa(email):
+            tfa = input("2FA-Code: ").strip()
+        creds = api.login(email, password, tfa)
+    except api.InternxtError as e:
+        print(f"Login failed: {e}", file=sys.stderr)
+        return 1
     creds.save()
     print(f"Logged in as {creds.email}. Credentials saved to {api.CREDENTIALS_FILE}")
     return 0
@@ -145,6 +150,9 @@ def cmd_mount(args) -> int:
         if args.debug_fuse:
             opts.add("debug")
         pyfuse3.init(fs, args.mountpoint, opts)
+    except api.InternxtError as e:  # expected, e.g. an insecure INXT_GATEWAY: message only, no traceback
+        _report(status_fd, False, f"Mount failed: {e}")
+        return 1
     except BaseException as e:
         _report(status_fd, False, f"Mount failed: {e}")
         raise
