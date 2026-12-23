@@ -1,0 +1,79 @@
+"""OPTIONAL smoke test against a REAL Internxt account (skipped unless credentials are given).
+
+    INXT_TEST_EMAIL=... INXT_TEST_PASSWORD=... [INXT_TEST_TFA=123456] ./run_tests.sh tests/live
+
+Use a throw-away test account. Everything happens in a folder `internxt-fuse-live-<random>` in the
+Drive root, which is moved to the trash at the end. Permissions are not touched, so the hidden
+permissions file is not created. Not yet run against a real account by the author.
+"""
+
+import os
+import threading
+import time
+import uuid
+
+import pyfuse3
+import pytest
+import trio
+
+from internxt_fuse import api
+from internxt_fuse.api import InternxtAPI
+from internxt_fuse.fs import InternxtFS
+from tests.conftest import needs_fuse
+
+EMAIL, PASSWORD = os.environ.get("INXT_TEST_EMAIL"), os.environ.get("INXT_TEST_PASSWORD")
+pytestmark = [needs_fuse, pytest.mark.skipif(not (EMAIL and PASSWORD), reason="INXT_TEST_EMAIL/PASSWORD not set")]
+
+
+@pytest.fixture()
+def live(tmp_path):
+    creds = api.login(EMAIL, PASSWORD, os.environ.get("INXT_TEST_TFA"))
+    client = InternxtAPI(creds, save_path=None)
+    fs = InternxtFS(client, cache_dir=str(tmp_path), dir_ttl=0)
+    mp = tmp_path / "mnt"
+    mp.mkdir()
+    pyfuse3.init(fs, str(mp), set(pyfuse3.default_options) | {"fsname=internxt-live"})
+    box = {}
+
+    async def run():
+        box["token"] = trio.lowlevel.current_trio_token()
+        await pyfuse3.main()
+
+    t = threading.Thread(target=lambda: trio.run(run), daemon=True)
+    t.start()
+    time.sleep(1)
+    work = mp / f"internxt-fuse-live-{uuid.uuid4().hex[:8]}"
+    try:
+        yield work
+    finally:
+        try:
+            for name in os.listdir(work):  # best effort: remove what the test left behind
+                p = work / name
+                if p.is_file():
+                    p.unlink()
+            work.rmdir()  # goes to the Drive trash
+        except OSError:
+            pass
+        box["token"].run_sync_soon(pyfuse3.terminate)
+        t.join(10)
+        pyfuse3.close(unmount=True)
+        trio.run(client.aclose)
+
+
+def test_real_account_roundtrip(live):
+    live.mkdir()
+    small, big = b"Hallo Internxt\n", os.urandom(5 * 1024 * 1024 + 7)
+    (live / "small.txt").write_bytes(small)
+    (live / "big.bin").write_bytes(big)
+    assert (live / "small.txt").read_bytes() == small
+    assert (live / "big.bin").read_bytes() == big
+    with open(live / "big.bin", "rb") as f:
+        f.seek(1_234_567)
+        assert f.read(4096) == big[1_234_567:1_234_567 + 4096]
+    (live / "sub").mkdir()
+    os.rename(live / "small.txt", live / "sub" / "renamed.txt")
+    assert sorted(os.listdir(live)) == ["big.bin", "sub"]
+    assert (live / "sub" / "renamed.txt").read_bytes() == small
+    (live / "sub" / "renamed.txt").unlink()
+    (live / "sub").rmdir()
+    assert os.listdir(live) == ["big.bin"]

@@ -221,3 +221,5 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+tests/ref/node_modules/
+tests/ref/package-lock.json

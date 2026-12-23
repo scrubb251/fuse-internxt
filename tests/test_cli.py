@@ -1,0 +1,86 @@
+"""Command line behaviour in real processes: background mount, exit codes, unmount."""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from internxt_fuse import api
+from tests.conftest import needs_fuse
+from tests.mock_internxt import make_creds
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture()
+def env(tmp_path):
+    """Isolated config dir with credentials; the gateway is unreachable on purpose."""
+    cfg = tmp_path / "xdg"
+    make_creds().save(cfg / "internxt-fuse" / "credentials.json")
+    e = dict(os.environ, XDG_CONFIG_HOME=str(cfg), INXT_GATEWAY="http://127.0.0.1:9", PYTHONPATH=str(ROOT))
+    e.pop("INXT_CLIENT_NAME", None)
+    return e
+
+
+def cli(env, *args, timeout=60):
+    return subprocess.run([sys.executable, "-m", "internxt_fuse", *args], env=env, capture_output=True,
+                          text=True, timeout=timeout, cwd="/")
+
+
+def mounted_paths():
+    return [l.split()[1] for l in Path("/proc/mounts").read_text().splitlines() if l.startswith("internxt ")]
+
+
+def test_not_logged_in(tmp_path):
+    env = dict(os.environ, XDG_CONFIG_HOME=str(tmp_path / "empty"), PYTHONPATH=str(ROOT))
+    (tmp_path / "m").mkdir()
+    r = cli(env, "mount", str(tmp_path / "m"))
+    assert r.returncode == 1 and "login" in r.stderr
+
+
+def test_mountpoint_must_be_a_directory(env, tmp_path):
+    r = cli(env, "mount", str(tmp_path / "nope"))
+    assert r.returncode == 1 and "kein Verzeichnis" in r.stderr
+
+
+def test_help_lists_main_options(env):
+    out = cli(env, "mount", "--help").stdout
+    for opt in ("--foreground", "--worm-dir", "--ignore-permission-errors", "--allow-other", "--log-file"):
+        assert opt in out
+
+
+@needs_fuse
+def test_permissions_load_failure_aborts_mount_with_exit_code_1(env, tmp_path):
+    mp = tmp_path / "mnt"
+    mp.mkdir()
+    r = cli(env, "mount", str(mp))
+    assert r.returncode == 1
+    assert "Rechte-Datei konnte nicht geladen werden" in r.stderr and "--ignore-permission-errors" in r.stderr
+    time.sleep(0.5)
+    assert str(mp) not in mounted_paths()  # the aborted mount was cleaned up
+
+
+@needs_fuse
+def test_background_mount_returns_0_and_unmount_stops_the_daemon(env, tmp_path):
+    mp = tmp_path / "mnt"
+    mp.mkdir()
+    log = tmp_path / "mount.log"
+    t0 = time.time()
+    r = cli(env, "mount", "--ignore-permission-errors", "--log-file", str(log), str(mp))
+    assert r.returncode == 0, r.stderr
+    assert time.time() - t0 < 30
+    try:
+        assert str(mp) in mounted_paths()  # mounted and the command already returned
+        with pytest.raises(OSError):  # read-only because the permissions could not be loaded
+            (mp / "x").write_text("x")
+        assert log.exists() and "READ-ONLY" in log.read_text()
+    finally:
+        subprocess.run(["fusermount3", "-u", str(mp)], check=False)
+    for _ in range(50):
+        if str(mp) not in mounted_paths():
+            break
+        time.sleep(0.1)
+    assert str(mp) not in mounted_paths()
