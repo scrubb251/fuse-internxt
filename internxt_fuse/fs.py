@@ -83,9 +83,16 @@ class InternxtFS(pyfuse3.Operations):
     supports_dot_lookup = False
     enable_writeback_cache = False
 
-    def __init__(self, api, cache_dir: str | None = None, dir_ttl: float = 30.0):
+    def __init__(self, api, cache_dir: str | None = None, dir_ttl: float = 30.0,
+                 worm_retention: float = 2 * 365 * 86400, worm_exclude: list[str] | None = None):
         super().__init__()
         self.api = api
+        self.worm_exclude_paths = worm_exclude or []  # folders (with subfolders) where no NEW locks are created
+        self.worm_excluded: set[str] = set()  # their uuids, resolved at startup; per mount, not persisted
+        self.startup_error: Exception | None = None
+        self.worm_retention = worm_retention  # seconds a file stays locked; 0 = WORM not enabled (no new locks)
+        self.now = time.time  # replaceable clock (tests)
+        self.readonly = False  # set when the permissions (and thus WORM flags) could not be loaded
         self.dir_ttl = dir_ttl
         self.cache_dir = cache_dir or tempfile.mkdtemp(prefix="internxt-fuse-")
         self.uid, self.gid = os.getuid(), os.getgid()
@@ -208,8 +215,77 @@ class InternxtFS(pyfuse3.Operations):
 
     async def _startup(self) -> None:
         await self._load_permissions()
+        if self.perm_error is not None:
+            # Without the permissions file the WORM flags are unknown, so nothing may be changed.
+            self.readonly = True
+            log.warning("permissions file not loaded: mount is READ-ONLY")
+        elif self.worm_exclude_paths:
+            try:
+                for path in self.worm_exclude_paths:
+                    self.worm_excluded.add((await self._resolve_dir(path)).uuid)
+            except Exception as e:
+                log.exception("could not resolve --worm-exclude")
+                self.startup_error = e
         self._perms_ready.set()
         await self._perm_flusher()
+
+    async def _resolve_dir(self, path: str) -> Node:
+        node = self.nodes[pyfuse3.ROOT_INODE]
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            raise ValueError("--worm-exclude darf nicht der Wurzelordner sein (WORM ganz abschalten: --worm weglassen)")
+        for part in parts:
+            ino = (await self._children(node)).get(part)
+            if ino is None or self.nodes[ino].kind != "dir":
+                raise ValueError(f"Ausnahmeordner {path!r} existiert nicht im Drive")
+            node = self.nodes[ino]
+        return node
+
+    def _worm_applies(self, n: Node) -> bool:
+        """New locks are created unless WORM is off or n lies in an excluded folder (existing locks always hold)."""
+        if self.worm_retention <= 0:
+            return False
+        cur = n
+        while True:
+            if cur.uuid is not None and cur.uuid in self.worm_excluded:
+                return False
+            if cur.inode == pyfuse3.ROOT_INODE:
+                return True
+            cur = self.nodes[cur.parent]
+
+    # ------------------------------------------------------------------ WORM
+
+    def _check_writable(self) -> None:
+        if self.readonly:
+            raise pyfuse3.FUSEError(errno.EROFS)
+
+    def _is_locked(self, n: Node) -> bool:
+        return self.perms.is_locked(n.uuid, self.now())
+
+    def _deny_locked(self, n: Node) -> None:
+        if self._is_locked(n):
+            raise pyfuse3.FUSEError(errno.EPERM)
+
+    async def _dir_has_locked(self, d: Node) -> bool:
+        for ino in (await self._children(d)).values():
+            k = self.nodes[ino]
+            if (k.kind == "file" and self._is_locked(k)) or (k.kind == "dir" and await self._dir_has_locked(k)):
+                return True
+        return False
+
+    async def _maybe_lock(self, n: Node) -> None:
+        """Lock a file once nobody has write permission any more. Saved before returning."""
+        if n.kind != "file" or n.uuid is None or self._is_locked(n) or self._is_meta(n) or not self._worm_applies(n):
+            return
+        if self._perm(n)[0] & 0o222:
+            return
+        self.perms.lock(n.uuid, self.now(), self.worm_retention)
+        try:
+            await self.flush_permissions(strict=True)
+        except Exception:
+            self.perms.unlock(n.uuid)
+            raise pyfuse3.FUSEError(errno.EIO)
+        log.info("locked %s until %s (WORM)", n.name, self.perms.locked[n.uuid][1])
 
     async def wait_ready(self) -> None:
         """Wait until the permission file has been loaded (check `perm_error` afterwards)."""
@@ -237,15 +313,19 @@ class InternxtFS(pyfuse3.Operations):
             self.perm_error = e
             self.perms.loaded_ok = False
 
-    async def flush_permissions(self) -> None:
+    async def flush_permissions(self, strict: bool = False) -> None:
+        """Save the permissions file. With strict=True failures are raised instead of retried later."""
         if not self.perms.dirty:
             return
         if not self.perms.loaded_ok:
+            if strict:
+                raise RuntimeError("permissions file was not loaded")
             return
         async with self._perm_lock:
             if not self.perms.dirty:
                 return
             self.perms.dirty = False
+            self.perms.prune(self.now())
             raw = self.perms.dumps()
             fd, path = tempfile.mkstemp(dir=self.cache_dir)
             try:
@@ -268,6 +348,8 @@ class InternxtFS(pyfuse3.Operations):
             except Exception:
                 self.perms.dirty = True
                 log.exception("could not save permissions, will retry")
+                if strict:
+                    raise
             finally:
                 os.unlink(path)
 
@@ -290,10 +372,15 @@ class InternxtFS(pyfuse3.Operations):
     async def setattr(self, inode, attr, fields, fh, ctx):
         await self._ready()
         n = self._node(inode)
+        changing = (fields.update_size or fields.update_mode or fields.update_uid or fields.update_gid
+                    or fields.update_mtime or fields.update_atime)
+        if changing:
+            self._check_writable()
+            self._deny_locked(n)
         if fields.update_size or fields.update_mode or fields.update_uid or fields.update_gid:
             self._deny_meta(n)
         if fields.update_mode or fields.update_uid or fields.update_gid:
-            mode, uid, gid = self._perm(n)
+            old_perm = mode, uid, gid = self._perm(n)
             if fields.update_mode:
                 mode = attr.st_mode & 0o7777
             if fields.update_uid:
@@ -301,6 +388,15 @@ class InternxtFS(pyfuse3.Operations):
             if fields.update_gid:
                 gid = attr.st_gid
             self._set_perm(n, (mode, uid, gid))
+            if fields.update_mode and n.kind == "file":
+                try:
+                    of = self.open_files.get(n.inode)
+                    if of and of.dirty and not mode & 0o222 and self._worm_applies(n):
+                        await self._commit(of)  # lock only after the data is safely stored
+                    await self._maybe_lock(n)
+                except BaseException:
+                    self._set_perm(n, old_perm)
+                    raise
         if fields.update_size:
             if n.kind == "dir":
                 raise pyfuse3.FUSEError(errno.EISDIR)
@@ -355,6 +451,7 @@ class InternxtFS(pyfuse3.Operations):
 
     async def mkdir(self, parent_inode, name, mode, ctx):
         await self._ready()
+        self._check_writable()
         parent = self._node(parent_inode)
         kids = await self._children(parent)
         sname = os.fsdecode(name)
@@ -372,8 +469,10 @@ class InternxtFS(pyfuse3.Operations):
 
     async def _remove(self, parent_inode, name, kind):
         parent = self._node(parent_inode)
+        self._check_writable()
         n = await self._child(parent_inode, name)
         self._deny_meta(n)
+        self._deny_locked(n)
         if kind == "dir":
             if n.kind != "dir":
                 raise pyfuse3.FUSEError(errno.ENOTDIR)
@@ -407,7 +506,11 @@ class InternxtFS(pyfuse3.Operations):
         n = await self._child(old_parent, old_name)
         dst_kids = await self._children(dst_dir)
         sname = os.fsdecode(new_name)
+        self._check_writable()
         self._deny_meta(n)
+        self._deny_locked(n)
+        if n.kind == "dir" and self.perms.has_active_locks(self.now()) and await self._dir_has_locked(n):
+            raise pyfuse3.FUSEError(errno.EPERM)
         if old_parent != new_parent or sname != n.name:
             if new_parent == pyfuse3.ROOT_INODE and sname == META_NAME:
                 raise pyfuse3.FUSEError(errno.EACCES)
@@ -460,7 +563,9 @@ class InternxtFS(pyfuse3.Operations):
         n = self._node(inode)
         writable = flags & (os.O_WRONLY | os.O_RDWR)
         if writable:
+            self._check_writable()
             self._deny_meta(n)
+            self._deny_locked(n)
             of = await self._materialize(n, truncate=bool(flags & os.O_TRUNC))
         else:
             of = self._get_open(n)
@@ -476,6 +581,7 @@ class InternxtFS(pyfuse3.Operations):
         sname = os.fsdecode(name)
         if sname in kids:
             raise pyfuse3.FUSEError(errno.EEXIST)
+        self._check_writable()
         if parent.inode == pyfuse3.ROOT_INODE and sname == META_NAME:
             raise pyfuse3.FUSEError(errno.EACCES)
         ino, self.next_inode = self.next_inode, self.next_inode + 1
@@ -510,6 +616,8 @@ class InternxtFS(pyfuse3.Operations):
         of = self.open_files[fh]
         if of.path is None:
             raise pyfuse3.FUSEError(errno.EBADF)
+        self._check_writable()
+        self._deny_locked(of.node)
         with open(of.path, "r+b") as f:
             f.seek(off)
             f.write(buf)
@@ -524,6 +632,7 @@ class InternxtFS(pyfuse3.Operations):
         if parent is None or (n.uuid is None and n.name not in (parent.children or {})):
             of.dirty = False  # deleted while open
             return
+        self._deny_locked(n)
         async with of.lock:
             size = os.path.getsize(of.path)
             try:
@@ -541,6 +650,7 @@ class InternxtFS(pyfuse3.Operations):
                 raise _err(e)
             n.size, n.file_id, n.mtime = size, file_id, time.time()
             of.dirty = False
+        await self._maybe_lock(n)  # created/written read-only: now final
 
     async def flush(self, fh):
         of = self.open_files.get(fh)

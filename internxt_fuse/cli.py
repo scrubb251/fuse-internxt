@@ -13,6 +13,14 @@ import trio
 
 from . import api
 from .fs import InternxtFS
+from .permissions import DEFAULT_RETENTION, parse_duration
+
+
+def _duration(text: str) -> float:
+    try:
+        return parse_duration(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
 
 
 def cmd_login(args) -> int:
@@ -76,16 +84,20 @@ async def serve(fs: InternxtFS, ignore_permission_errors: bool, report) -> int:
     async with trio.open_nursery() as nursery:
         nursery.start_soon(pyfuse3.main)
         await fs.wait_ready()
-        if fs.perm_error is not None and not ignore_permission_errors:
+        if fs.startup_error is not None:
+            report(False, f"Ungültige Option: {fs.startup_error}")
+            code = 1
+            pyfuse3.terminate()
+        elif fs.perm_error is not None and not ignore_permission_errors:
             msg = (f"Rechte-Datei konnte nicht geladen werden: {fs.perm_error}. "
-                   "Mit --ignore-permission-errors trotzdem mounten (Rechte werden dann nicht gespeichert).")
+                   "Mit --ignore-permission-errors trotzdem mounten (dann nur lesend).")
             report(False, msg)
             code = 1
             pyfuse3.terminate()
         else:
             if fs.perm_error is not None:
                 logging.getLogger("internxt_fuse").warning(
-                    "Rechte-Datei nicht ladbar, mounte trotzdem; Rechte werden NICHT gespeichert")
+                    "Rechte-Datei nicht ladbar, mounte trotzdem NUR LESEND (WORM-Status unbekannt)")
             report(True)
     return code
 
@@ -123,7 +135,8 @@ def cmd_mount(args) -> int:
     client = None
     try:
         client = api.InternxtAPI(creds)
-        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl)
+        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_retention=(args.worm_retention or parse_duration(DEFAULT_RETENTION)) if args.worm else 0,
+                        worm_exclude=args.worm_exclude)
         opts = set(pyfuse3.default_options)
         opts.add("fsname=internxt")
         opts.add("default_permissions")  # kernel enforces the modes/owners kept by the filesystem
@@ -163,12 +176,27 @@ def main(argv=None) -> None:
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")
+    m.add_argument("--worm", action="store_true",
+                   help="WORM aktivieren: Eine Datei wird für eine feste Dauer gesperrt, sobald niemand mehr "
+                        "Schreibrechte hat (chmod a-w). Ohne diese Option entstehen keine neuen Sperren; bereits "
+                        "gesperrte Dateien bleiben bis zum Ablauf gesperrt.")
+    m.add_argument("--worm-retention", default=None, type=_duration, metavar="DAUER",
+                   help=f"nur mit --worm: Dauer der Sperre. Zahl + s, min, h, d, w oder y (y = 365 Tage), "
+                        f"Standard {DEFAULT_RETENTION}. Das Ablaufdatum wird beim Sperren festgeschrieben.")
+    m.add_argument("--worm-exclude", action="append", default=[], metavar="PFAD",
+                   help="nur mit --worm: Drive-Ordner (z. B. /Projekte/git), in dem keine neuen WORM-Sperren entstehen; wiederholbar, "
+                        "schließt Unterordner ein, gilt nur für diesen Mount. Bereits gesperrte Dateien bleiben bis zum "
+                        "Ablauf gesperrt.")
     m.add_argument("--ignore-permission-errors", action="store_true",
-                   help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (Rechte werden dann nicht gespeichert)")
+                   help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (dann nur lesend)")
     m.add_argument("--allow-other", action="store_true")
     m.add_argument("--debug-fuse", action="store_true")
     m.set_defaults(func=cmd_mount)
     args = p.parse_args(argv)
+    if args.cmd == "mount" and not args.worm and (args.worm_retention is not None or args.worm_exclude):
+        used = " und ".join(o for o, v in (("--worm-retention", args.worm_retention is not None),
+                                            ("--worm-exclude", bool(args.worm_exclude))) if v)
+        p.error(f"{used} gilt nur zusammen mit --worm (WORM ist ohne diese Option nicht aktiv)")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     sys.exit(args.func(args))

@@ -1,5 +1,6 @@
 """Permission handling: modes/owners are enforced by the kernel and persisted in a hidden JSON file."""
 
+import errno
 import json
 import os
 import stat
@@ -87,7 +88,7 @@ def test_meta_file_is_readonly_through_the_mount(tmp_path, mock):
         meta = mp / META_NAME
         assert META_NAME in os.listdir(mp)
         assert stat.S_IMODE(meta.stat().st_mode) == 0o444
-        assert json.loads(meta.read_text())["version"] == 1
+        assert json.loads(meta.read_text())["version"] == 2
         for op in (lambda: open(meta, "w"), lambda: os.unlink(meta), lambda: os.chmod(meta, 0o666),
                    lambda: os.rename(meta, mp / "other"), lambda: os.rename(mp / "x", meta),
                    lambda: os.truncate(meta, 0)):
@@ -131,7 +132,7 @@ def test_store_roundtrip_and_defaults():
     s2.loads(s.dumps())
     assert s2.entries == {"u1": (0o600, 1000, 1000), "u3": (0o644, 0, 0)}
     with pytest.raises(ValueError):
-        s2.loads(b'{"version": 2, "entries": {}}')
+        s2.loads(b'{"version": 3, "entries": {}}')
 
 
 # ---- loading errors -------------------------------------------------------
@@ -195,16 +196,17 @@ def test_unreadable_permissions_file_aborts_mount(tmp_path, mock, content):
     assert reports[0][0] is False and "ignore-permission-errors" in reports[0][1]
 
 
-def test_ignore_flag_mounts_but_never_overwrites_broken_file(tmp_path, mock):
+def test_ignore_flag_mounts_read_only_and_never_overwrites_broken_file(tmp_path, mock):
     broken = b"not json"
     u = _plant_meta(mock, broken)
     with mounted(tmp_path, mock) as (mp, fs, run):  # default_options only, no cli involved
-        (mp / "a").write_text("a")
-        os.chmod(mp / "a", 0o600)
-        run(fs.flush_permissions)
-        assert fs.perm_error is not None
+        assert fs.perm_error is not None and fs.readonly
+        for op in (lambda: (mp / "a").write_text("a"), lambda: (mp / "d").mkdir()):
+            with pytest.raises(OSError) as e:
+                op()
+            assert e.value.errno == errno.EROFS  # WORM state unknown -> read-only
+        assert os.listdir(mp) == [META_NAME]  # reading still works
         assert mock.plaintext(u) == broken  # remote file untouched
-        assert len([f for f in mock.files.values() if f["plainName"].startswith(".internxt")]) == 1
 
     from internxt_fuse.api import InternxtAPI
     from internxt_fuse.fs import InternxtFS

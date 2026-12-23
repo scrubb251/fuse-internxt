@@ -17,12 +17,12 @@ needs_fuse = pytest.mark.skipif(
 
 
 @contextlib.contextmanager
-def mounted(tmp_path, mock, name="mnt", allow_other=False):
+def mounted(tmp_path, mock, name="mnt", allow_other=False, **fs_kwargs):
     """Mount a fresh InternxtFS (backed by `mock`) and yield (mountpoint, fs, run_async)."""
     api = InternxtAPI(mock.creds, save_path=None, transport=mock.transport)
     mp = tmp_path / name
     mp.mkdir()
-    fs = InternxtFS(api, cache_dir=str(tmp_path), dir_ttl=0)
+    fs = InternxtFS(api, cache_dir=str(tmp_path), dir_ttl=0, **fs_kwargs)
     opts = set(pyfuse3.default_options) | {"fsname=internxt-test"}
     if allow_other:
         opts.add("allow_other")
