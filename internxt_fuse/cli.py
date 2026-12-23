@@ -76,16 +76,20 @@ async def serve(fs: InternxtFS, ignore_permission_errors: bool, report) -> int:
     async with trio.open_nursery() as nursery:
         nursery.start_soon(pyfuse3.main)
         await fs.wait_ready()
-        if fs.perm_error is not None and not ignore_permission_errors:
+        if fs.startup_error is not None:
+            report(False, f"WORM-Einrichtung fehlgeschlagen: {fs.startup_error}")
+            code = 1
+            pyfuse3.terminate()
+        elif fs.perm_error is not None and not ignore_permission_errors:
             msg = (f"Rechte-Datei konnte nicht geladen werden: {fs.perm_error}. "
-                   "Mit --ignore-permission-errors trotzdem mounten (Rechte werden dann nicht gespeichert).")
+                   "Mit --ignore-permission-errors trotzdem mounten (dann nur lesend).")
             report(False, msg)
             code = 1
             pyfuse3.terminate()
         else:
             if fs.perm_error is not None:
                 logging.getLogger("internxt_fuse").warning(
-                    "Rechte-Datei nicht ladbar, mounte trotzdem; Rechte werden NICHT gespeichert")
+                    "Rechte-Datei nicht ladbar, mounte trotzdem NUR LESEND (WORM-Status unbekannt)")
             report(True)
     return code
 
@@ -123,7 +127,7 @@ def cmd_mount(args) -> int:
     client = None
     try:
         client = api.InternxtAPI(creds)
-        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl)
+        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_dirs=args.worm_dir)
         opts = set(pyfuse3.default_options)
         opts.add("fsname=internxt")
         opts.add("default_permissions")  # kernel enforces the modes/owners kept by the filesystem
@@ -163,8 +167,12 @@ def main(argv=None) -> None:
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")
+    m.add_argument("--worm-dir", action="append", default=[], metavar="PFAD",
+                   help="Drive-Ordner (z. B. /Archiv) als WORM-Ordner festlegen, wiederholbar. Dort wird eine Datei "
+                        "endgültig gesperrt, sobald niemand mehr Schreibrechte hat (chmod a-w). Die Festlegung wird in "
+                        "der Rechte-Datei gespeichert und lässt sich über dieses Modul nicht wieder entfernen.")
     m.add_argument("--ignore-permission-errors", action="store_true",
-                   help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (Rechte werden dann nicht gespeichert)")
+                   help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (dann nur lesend)")
     m.add_argument("--allow-other", action="store_true")
     m.add_argument("--debug-fuse", action="store_true")
     m.set_defaults(func=cmd_mount)
