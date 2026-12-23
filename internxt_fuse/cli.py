@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import logging
+import os
 import sys
 
 import pyfuse3
@@ -32,22 +33,82 @@ def cmd_logout(args) -> int:
     return 0
 
 
+def _daemonize() -> int:
+    """Fork into the background. Returns a pipe fd in the child to report mount success.
+
+    The parent blocks until the child reports, then exits with 0 (mounted) or 1 (failed),
+    so `internxt-fuse mount` only returns once the filesystem is actually usable.
+    """
+    r, w = os.pipe()
+    if os.fork():  # parent
+        os.close(w)
+        msg = b""
+        while chunk := os.read(r, 4096):
+            msg += chunk
+        if msg.startswith(b"ok"):
+            os._exit(0)
+        print(msg[3:].decode(errors="replace") or "Mount fehlgeschlagen.", file=sys.stderr)
+        os._exit(1)
+    os.close(r)
+    os.setsid()
+    if os.fork():  # second fork: never become a session leader again
+        os._exit(0)
+    return w
+
+
+def _report(fd: int | None, ok: bool, text: str = "") -> None:
+    if fd is None:
+        return
+    os.write(fd, (b"ok" if ok else b"er ") + text.encode())
+    os.close(fd)
+
+
 def cmd_mount(args) -> int:
     try:
         creds = api.Credentials.load()
     except FileNotFoundError:
         print("Nicht angemeldet. Bitte zuerst `internxt-fuse login` ausführen.", file=sys.stderr)
         return 1
-    client = api.InternxtAPI(creds)
-    fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl)
-    opts = set(pyfuse3.default_options)
-    opts.add("fsname=internxt")
-    opts.discard("default_permissions")
-    if args.allow_other:
-        opts.add("allow_other")
-    if args.debug_fuse:
-        opts.add("debug")
-    pyfuse3.init(fs, args.mountpoint, opts)
+    # absolute paths: the daemon chdirs to /
+    args.mountpoint = os.path.abspath(args.mountpoint)
+    if args.cache_dir:
+        args.cache_dir = os.path.abspath(args.cache_dir)
+    if not os.path.isdir(args.mountpoint):
+        print(f"Mountpoint {args.mountpoint} ist kein Verzeichnis.", file=sys.stderr)
+        return 1
+
+    status_fd = None
+    if not args.foreground:
+        log_path = os.path.abspath(args.log_file) if args.log_file else str(api.CONFIG_DIR / "mount.log")
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        status_fd = _daemonize()
+        os.chdir("/")
+        devnull = os.open(os.devnull, os.O_RDWR)
+        log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.dup2(devnull, 0)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, force=True,
+                            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    client = None
+    try:
+        client = api.InternxtAPI(creds)
+        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl)
+        opts = set(pyfuse3.default_options)
+        opts.add("fsname=internxt")
+        opts.discard("default_permissions")
+        if args.allow_other:
+            opts.add("allow_other")
+        if args.debug_fuse:
+            opts.add("debug")
+        pyfuse3.init(fs, args.mountpoint, opts)
+    except BaseException as e:
+        _report(status_fd, False, f"Mount fehlgeschlagen: {e}")
+        raise
+    _report(status_fd, True)
     try:
         trio.run(pyfuse3.main)
     except KeyboardInterrupt:
@@ -66,7 +127,9 @@ def main(argv=None) -> None:
     lg.add_argument("--email")
     lg.set_defaults(func=cmd_login)
     sub.add_parser("logout", help="gespeicherte Zugangsdaten löschen").set_defaults(func=cmd_logout)
-    m = sub.add_parser("mount", help="Drive einhängen (Vordergrund, Strg+C zum Aushängen)")
+    m = sub.add_parser("mount", help="Drive einhängen (läuft danach im Hintergrund; Aushängen mit fusermount3 -u)")
+    m.add_argument("-f", "--foreground", action="store_true", help="im Vordergrund bleiben (Strg+C hängt aus)")
+    m.add_argument("--log-file", help="Logdatei im Hintergrundbetrieb (Standard: ~/.config/internxt-fuse/mount.log)")
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")

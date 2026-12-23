@@ -14,7 +14,9 @@ sudo apt install fuse3 libfuse3-dev pkg-config   # Debian/Ubuntu
 pip install .                                    # installiert pyfuse3, trio, httpx, cryptography
 internxt-fuse login                              # E-Mail, Passwort, ggf. 2FA
 mkdir ~/internxt && internxt-fuse mount ~/internxt
-# Aushängen: Strg+C  oder  fusermount3 -u ~/internxt
+# kehrt nach erfolgreichem Mount mit Exit-Code 0 zurück, der Mount läuft im Hintergrund
+# Aushängen: fusermount3 -u ~/internxt   (Log: ~/.config/internxt-fuse/mount.log)
+# Im Vordergrund: internxt-fuse mount -f ~/internxt  (Strg+C hängt aus)
 ```
 
 Zugangsdaten (JWT + entschlüsselte Mnemonic) liegen in `~/.config/internxt-fuse/credentials.json` (0600).
