@@ -37,11 +37,11 @@ for f in "${files[@]}"; do
   out=$(.venv/bin/python -m pytest -q -p no:cacheprovider ${PYTEST_ARGS:-} "$f" 2>&1); rc=$?
   echo "$out" | tail -n 25
   line=$(echo "$out" | tail -n 1)
-  case $rc in 0) st=OK;; 5) st=KEINE-TESTS;; *) st=FEHLER; failed=1;; esac
+  case $rc in 0) st=OK;; 5) st=NO-TESTS;; *) st=FAILED; failed=1;; esac
   summary+=("$(printf '%-12s %-36s %s' "$st" "$f" "$line")")
 done
 
-echo; echo "================ Zusammenfassung ================"
+echo; echo "================ Summary ================"
 printf '%s\n' "${summary[@]}"
-[ $failed -eq 0 ] && echo "Alle Testdateien erfolgreich." || echo "Es gab Fehler."
+[ $failed -eq 0 ] && echo "All test files passed." || echo "There were failures."
 exit $failed

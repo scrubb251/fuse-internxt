@@ -43,7 +43,7 @@ def test_not_logged_in(tmp_path):
 
 def test_mountpoint_must_be_a_directory(env, tmp_path):
     r = cli(env, "mount", str(tmp_path / "nope"))
-    assert r.returncode == 1 and "kein Verzeichnis" in r.stderr
+    assert r.returncode == 1 and "is not a directory" in r.stderr
 
 
 def test_help_lists_main_options(env):
@@ -58,7 +58,7 @@ def test_permissions_load_failure_aborts_mount_with_exit_code_1(env, tmp_path):
     mp.mkdir()
     r = cli(env, "mount", str(mp))
     assert r.returncode == 1
-    assert "Rechte-Datei konnte nicht geladen werden" in r.stderr and "--ignore-permission-errors" in r.stderr
+    assert "Could not load the permissions file" in r.stderr and "--ignore-permission-errors" in r.stderr
     time.sleep(0.5)
     assert str(mp) not in mounted_paths()  # the aborted mount was cleaned up
 
@@ -88,5 +88,5 @@ def test_background_mount_returns_0_and_unmount_stops_the_daemon(env, tmp_path):
 
 def test_invalid_worm_retention_is_rejected_before_mounting(env, tmp_path):
     (tmp_path / "m").mkdir()
-    r = cli(env, "mount", "--worm-retention", "2jahre", str(tmp_path / "m"))
-    assert r.returncode == 2 and "ungültige Dauer" in r.stderr
+    r = cli(env, "mount", "--worm-retention", "2years", str(tmp_path / "m"))
+    assert r.returncode == 2 and "invalid duration" in r.stderr

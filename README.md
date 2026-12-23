@@ -1,76 +1,76 @@
 # internxt-fuse
 
-Internxt Drive als FUSE-Dateisystem unter Linux (Python, lesen **und** schreiben).
-Ende-zu-Ende-Verschlüsselung bleibt erhalten: Ver- und Entschlüsselung passieren lokal,
-Internxt sieht nur Chiffretext.
+Internxt Drive as a FUSE filesystem on Linux (Python, **read and write**).
+End-to-end encryption is preserved: files are encrypted and decrypted locally,
+Internxt only ever sees ciphertext.
 
-> **Status: Prototyp.** Krypto und Dateisystem sind getestet (siehe unten), gegen einen
-> echten Internxt-Account wurde noch nichts ausgeführt.
+> **Status: prototype.** The crypto and the filesystem are tested (see below), but nothing has been
+> run against a real Internxt account yet.
 
-## Benutzung
+## Usage
 
 ```bash
 sudo apt install fuse3 libfuse3-dev pkg-config   # Debian/Ubuntu
-pip install .                                    # installiert pyfuse3, trio, httpx, cryptography
-internxt-fuse login                              # E-Mail, Passwort, ggf. 2FA
+pip install .                                    # installs pyfuse3, trio, httpx, cryptography
+internxt-fuse login                              # email, password, 2FA code if enabled
 mkdir ~/internxt && internxt-fuse mount ~/internxt
-# kehrt nach erfolgreichem Mount mit Exit-Code 0 zurück, der Mount läuft im Hintergrund
-# Aushängen: fusermount3 -u ~/internxt   (Log: ~/.config/internxt-fuse/mount.log)
-# Im Vordergrund: internxt-fuse mount -f ~/internxt  (Strg+C hängt aus)
+# returns with exit code 0 once the mount is up; the mount keeps running in the background
+# unmount: fusermount3 -u ~/internxt   (log: ~/.config/internxt-fuse/mount.log)
+# stay in the foreground: internxt-fuse mount -f ~/internxt  (Ctrl+C unmounts)
 ```
 
-Zugangsdaten (JWT + entschlüsselte Mnemonic) liegen in `~/.config/internxt-fuse/credentials.json` (0600).
-Das Passwort selbst wird nicht gespeichert.
+The credentials (JWT + decrypted mnemonic) are stored in `~/.config/internxt-fuse/credentials.json` (mode 0600).
+The password itself is never stored.
 
-## Wie es funktioniert
+## How it works
 
-| Thema | Umsetzung |
+| Topic | Implementation |
 |---|---|
-| FUSE-Bibliothek | `pyfuse3` (async/trio, libfuse3, aktiv gepflegt; `fusepy` ist unmaintained) |
-| Login | `POST /drive/auth/login` → `sKey`; Passwort-Hash = PBKDF2-SHA1(10000) → AES-CBC (CryptoJS-Format, öffentlicher App-Secret) → `POST /drive/auth/cli/login/access` (wie `@internxt/cli`) |
-| Mnemonic | mit dem Passwort entschlüsselt (CryptoJS-AES), daraus alle Dateischlüssel |
-| Dateischlüssel | `sha512(sha512(bip39seed ‖ bucketId)[:32] ‖ index)[:32]`, IV = `index[:16]`, AES-256-CTR |
-| Listing | `GET /drive/folders/v2/content/{uuid}/folders|files` (Cursor-Paginierung), Namen kommen im Klartext (`plainName` + `type`) |
-| Lesen | Shard-URLs via `GET /network/buckets/{bucket}/files/{id}/info`, HTTP-Range + CTR an beliebigem Offset → echtes Streaming/Seeking ohne Komplett-Download |
-| Schreiben | Datei wird lokal zwischengespeichert, bei `flush`/`close` verschlüsselt hochgeladen (`/v2/buckets/…/files/start` → PUT → `finish`, ab 100 MB multipart à 15 MB), dann Drive-Eintrag `POST /drive/files` bzw. `PUT /drive/files/{uuid}` |
+| FUSE library | `pyfuse3` (async/trio, libfuse3, actively maintained; `fusepy` is unmaintained) |
+| Login | `POST /drive/auth/login` → `sKey`; password hash = PBKDF2-SHA1 (10000 rounds) → AES-CBC (CryptoJS format, public app secret) → `POST /drive/auth/cli/login/access` (same as `@internxt/cli`) |
+| Mnemonic | decrypted with the password (CryptoJS AES); all file keys are derived from it |
+| File key | `sha512(sha512(bip39seed ‖ bucketId)[:32] ‖ index)[:32]`, IV = `index[:16]`, AES-256-CTR |
+| Listing | `GET /drive/folders/v2/content/{uuid}/folders|files` (cursor pagination); names are plaintext (`plainName` + `type`) |
+| Reading | shard URLs via `GET /network/buckets/{bucket}/files/{id}/info`, HTTP range + CTR at any offset → real streaming/seeking without downloading the whole file |
+| Writing | the file is cached locally and uploaded encrypted on `flush`/`close` (`/v2/buckets/…/files/start` → PUT → `finish`, multipart with 15 MB parts above 100 MB), then the Drive entry is created (`POST /drive/files`) or replaced (`PUT /drive/files/{uuid}`) |
 | mkdir/rename/move | `POST /folders`, `PUT …/meta`, `PATCH …/{uuid}` |
-| Rechte | Der Kernel prüft Rechte (`default_permissions`). Modi/Besitzer liegen in der versteckten Datei `.internxt-fuse-permissions.json` im Drive-Wurzelordner (Schlüssel = UUID, übersteht Umbenennen/Verschieben; nur Abweichungen von 755/644 und vom mountenden Nutzer werden gespeichert). Im Mount ist die Datei schreibgeschützt (0444); nur das Modul schreibt sie, verzögert (~2 s) und beim Aushängen. uid/gid sind numerisch und gelten daher nur auf Rechnern mit gleichen IDs. |
-| WORM | **Nur mit `mount --worm`** (ohne die Option entstehen keine neuen Sperren; bestehende gelten bis zu ihrem Ablauf weiter). Dann gilt es im ganzen Drive: Eine Datei wird **für eine feste Dauer gesperrt**, sobald niemand mehr Schreibrechte hat (`chmod a-w`/`444`, oder Anlegen mit Modus 0444 und Schließen). Die Dauer gibt `--worm-retention` an (`2y` Standard; Zahl + `s`, `min`, `h`, `d`, `w`, `y` mit y = 365 Tage). `--worm-retention` und `--worm-exclude` ohne `--worm` brechen den Mount mit einer Fehlermeldung ab. Gesperrte Dateien lassen sich über das Modul nicht schreiben, kürzen, löschen, umbenennen, ersetzen oder in Rechten/Zeiten ändern, auch nicht als root und nicht mit `chmod u+w`; Ordner mit gesperrten Dateien lassen sich nicht umbenennen oder verschieben. Sperre und Ablaufdatum (`locked`: `at`, `until`, UTC) stehen in der Rechte-Datei und werden gespeichert, bevor `chmod` Erfolg meldet (sonst `EIO`, keine Sperre). Das Ablaufdatum steht beim Sperren fest; eine andere Dauer bei einem späteren Mount ändert bestehende Sperren nicht. Nach Ablauf ist die Datei eine normale schreibgeschützte Datei (freigeben mit `chmod`, löschbar). `--worm-exclude /Ordner` (wiederholbar, inkl. Unterordner, nur für diesen Mount) verhindert **neue** Sperren dort, z. B. für Git-Repositories (Git legt schreibgeschützte Objekte an); bereits gesperrte Dateien bleiben bis zum Ablauf gesperrt. Schon vorher schreibgeschützte Dateien werden nicht rückwirkend gesperrt, sondern erst bei erneutem `chmod`. **Grenzen:** Der Schutz gilt nur in diesem Modul; über die Internxt-Web-App oder andere Clients lassen sich Dateien und Rechte-Datei weiter ändern. Das Ablaufdatum wird mit der Uhr des Clients geprüft. |
-| Löschen | verschiebt in den Papierkorb (`POST /storage/trash/add`), nicht endgültig |
+| Permissions | The kernel enforces permissions (`default_permissions`). Modes and owners are kept in the hidden file `.internxt-fuse-permissions.json` in the Drive root (keyed by UUID, so they survive rename/move; only deviations from 755/644 and from the mounting user are stored). Through the mount the file is read-only (0444); only this module writes it, delayed by about 2 s and on unmount. uid/gid are numeric and therefore only meaningful on machines with the same ids. |
+| WORM | **Only with `mount --worm`** (without it no new locks are created; existing locks keep holding until they expire). It then applies to the whole Drive: a file is **locked for a fixed time** as soon as nobody has write permission any more (`chmod a-w`/`444`, or creating it with mode 0444 and closing it). `--worm-retention` sets the duration (default `2y`; number + `s`, `min`, `h`, `d`, `w` or `y`, where y = 365 days). `--worm-retention` and `--worm-exclude` without `--worm` abort the mount with an error message. A locked file cannot be written, truncated, deleted, renamed, replaced, or have its permissions/times changed through this module, not even by root and not with `chmod u+w`; folders that contain locked files cannot be renamed or moved. The lock and its end date (`locked`: `at`, `until`, UTC) are stored in the permissions file and saved before `chmod` reports success (otherwise `EIO` and no lock). The end date is fixed when the file is locked; mounting later with a different duration does not change existing locks. After expiry the file is an ordinary read-only file again (release it with `chmod`, or delete it). `--worm-exclude /folder` (repeatable, includes subfolders, this mount only) prevents **new** locks there, e.g. for Git repositories (Git creates read-only objects); files that are already locked stay locked until they expire. Files that were already read-only before are not locked retroactively, only on the next `chmod`. **Limits:** the protection only applies inside this module; files and the permissions file can still be changed through the Internxt web app or other clients. The end date is checked against the client's clock. |
+| Deleting | moves to the trash (`POST /storage/trash/add`), not permanent |
 
 ## Tests
 
 ```bash
-./run_tests.sh            # oder: make test
+./run_tests.sh            # or: make test
 ```
 
-Ein Kommando startet alle Testdateien nacheinander (pyfuse3 unterstützt nur einen Mount pro Prozess), legt beim
-ersten Lauf `.venv` an, installiert Abhängigkeiten und gibt am Ende eine Zusammenfassung aus; Exit-Code 1 bei
-Fehlern. Einzelne Dateien: `./run_tests.sh tests/test_worm.py`, zusätzliche pytest-Optionen über `PYTEST_ARGS="-x -k chmod"`.
-Voraussetzung für die FUSE-Tests: `fuse3`, `libfuse3-dev`, `/dev/fuse` (sonst werden sie übersprungen).
+One command runs all test files one after the other (pyfuse3 supports only one mount per process), creates `.venv`
+on the first run, installs the dependencies, and prints a summary at the end; exit code 1 on failures. Single files:
+`./run_tests.sh tests/test_worm.py`; extra pytest options via `PYTEST_ARGS="-x -k chmod"`.
+The FUSE tests need `fuse3`, `libfuse3-dev` and `/dev/fuse` (they are skipped otherwise).
 
-| Datei | Prüft |
+| File | Covers |
 |---|---|
-| `test_crypto.py` | Known-Answer-Tests der Krypto (Werte aus dem Original-JavaScript) |
-| `test_crypto_crosscheck.py` | Vergleich mit dem Originalcode aus `internxt/cli`/`inxt-js` unter Node.js (braucht `node`+`npm`, wird automatisch installiert) |
-| `test_login.py` | Login, 2FA, falsches Passwort, Zugangsdatei (0600), Token-Refresh |
-| `test_api.py` | Upload/Download (einfach, multipart, leer), Range-Reads, Hash-Prüfung, Ordner-/Dateieinträge |
-| `test_mount.py` | echter FUSE-Mount gegen Mock: Schreiben/Lesen, mkdir, rename, move, Truncate, statfs, Unicode |
-| `test_permissions.py` | chmod/umask, Persistenz, schreibgeschützte Rechte-Datei, Kernel-Durchsetzung, Ladefehler |
-| `test_worm.py` | WORM: Sperre per chmod/Anlegen, Durchsetzung auch als root, Ablauf, feste Frist über Remounts, Ausnahmeordner, Dauer-Parser |
-| `test_cli.py` | echte Prozesse: Hintergrund-Mount mit Exit-Code 0, Abbruch mit 1, Aushängen |
-| `live/test_live.py` | **optional** gegen einen echten Account (`INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); bisher nicht gegen einen echten Account gelaufen |
+| `test_crypto.py` | known-answer tests of the crypto (values from the original JavaScript) |
+| `test_crypto_crosscheck.py` | comparison with the original code from `internxt/cli`/`inxt-js` under Node.js (needs `node` + `npm`, installed automatically) |
+| `test_login.py` | login, 2FA, wrong password, credentials file (0600), token refresh |
+| `test_api.py` | upload/download (single, multipart, empty), range reads, hash check, folder/file entries |
+| `test_mount.py` | real FUSE mount against the mock: write/read, mkdir, rename, move, truncate, statfs, Unicode |
+| `test_permissions.py` | chmod/umask, persistence, read-only permissions file, kernel enforcement, load errors |
+| `test_worm.py` | WORM: locking via chmod/create, enforcement even as root, expiry, fixed end date across remounts, excluded folders, duration parser |
+| `test_cli.py` | real processes: background mount with exit code 0, abort with 1, unmount |
+| `live/test_live.py` | **optional**, against a real account (`INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); has not been run against a real account yet |
 
-Die Mock-API (`tests/mock_internxt.py`) prüft wie der echte Server Bearer-/Basic-Auth, Shard-Hashes und Multipart-ETags.
+The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes and multipart ETags like the real server.
 
-## Bekannte Lücken / nächste Schritte
+## Known gaps / next steps
 
-1. **Test gegen echten Account** (Login, Upload, Download) – wichtigster offener Punkt. Die API
-   ist nicht öffentlich dokumentiert und der Client sendet `internxt-client: internxt-fuse`; Internxt
-   kann unbekannte Clients ablehnen oder Header (z. B. `x-internxt-desktop-header`) verlangen.
-2. Legacy-Dateien (Format v1, ohne `version`) werden nicht gelesen.
-3. Große Dateien: Schreiben ist Whole-File (lokaler Cache nötig), Multipart-Upload ist bisher sequenziell.
-4. Token-Refresh ist implementiert (`/users/cli/refresh`), aber ungetestet; bei abgelaufenem Token ist `login` nötig.
-5. Konfliktbehandlung bei parallelen Änderungen von mehreren Clients (aktuell: Verzeichnis-Cache 30 s, letzter Schreiber gewinnt).
-6. Rechte: ACLs/xattrs fehlen. Lässt sich die Rechte-Datei beim Mount nicht laden (Netzwerk, kaputtes JSON, unbekannte Version), bricht `mount` mit Exit-Code 1 ab; eine fehlende Datei ist kein Fehler. Mit `--ignore-permission-errors` wird trotzdem gemountet, aber **nur lesend** (der WORM-Status ist unbekannt), und die vorhandene Datei wird nie überschrieben.
-7. Workspaces/Teams, geteilte Ordner, Versionierung, systemd-Unit/`/etc/fstab`-Helper, Papierkorb-Ordner.
+1. **Test against a real account** (login, upload, download) – the most important open point. The API is
+   not publicly documented and the client sends `internxt-client: internxt-fuse`; Internxt may reject
+   unknown clients or require headers (e.g. `x-internxt-desktop-header`).
+2. Legacy files (format v1, without `version`) are not read.
+3. Large files: writing is whole-file (needs a local cache), multipart upload is sequential so far.
+4. Token refresh is implemented (`/users/cli/refresh`) but untested against the real service; with an expired token `login` is required.
+5. Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
+6. Permissions: no ACLs/xattrs. If the permissions file cannot be loaded at mount time (network, broken JSON, unknown version), `mount` aborts with exit code 1; a missing file is not an error. With `--ignore-permission-errors` it mounts anyway, but **read-only** (the WORM state is unknown), and the existing file is never overwritten.
+7. Workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.

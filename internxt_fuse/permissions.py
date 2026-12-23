@@ -42,7 +42,7 @@ def parse_duration(text: str) -> float:
     t = text.strip().lower()
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|min|h|d|w|y)", t)
     if not m or float(m.group(1)) <= 0:
-        raise ValueError(f"ungültige Dauer {text!r} (erlaubt: Zahl + s, min, h, d, w oder y, z. B. 2y, 90d)")
+        raise ValueError(f"invalid duration {text!r} (allowed: number + s, min, h, d, w or y, e.g. 2y, 90d)")
     return float(m.group(1)) * _UNITS[m.group(2)]
 
 

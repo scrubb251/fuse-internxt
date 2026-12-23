@@ -243,10 +243,10 @@ def test_excluded_folders_get_no_new_locks_but_existing_locks_hold(tmp_path, moc
 
 @needs_fuse
 def test_unknown_or_root_exclude_fails_startup(tmp_path, mock):
-    with mounted(tmp_path, mock, worm_exclude=["/gibt-es-nicht"]) as (mp, fs, run):
-        assert fs.startup_error is not None and "gibt-es-nicht" in str(fs.startup_error)
+    with mounted(tmp_path, mock, worm_exclude=["/does-not-exist"]) as (mp, fs, run):
+        assert fs.startup_error is not None and "does-not-exist" in str(fs.startup_error)
     with mounted(tmp_path, mock, "m2", worm_exclude=["/"]) as (mp, fs, run):
-        assert fs.startup_error is not None and "--worm weglassen" in str(fs.startup_error)
+        assert fs.startup_error is not None and "omit --worm" in str(fs.startup_error)
 
 
 @needs_fuse
@@ -289,9 +289,9 @@ def test_parse_duration_rejects_garbage(text):
 def test_cli_requires_worm_flag_for_its_options(capsys):
     from internxt_fuse import cli
     for args, name in ((["--worm-retention", "1y"], "--worm-retention"), (["--worm-exclude", "/a"], "--worm-exclude"),
-                       (["--worm-retention", "1y", "--worm-exclude", "/a"], "--worm-retention und --worm-exclude")):
+                       (["--worm-retention", "1y", "--worm-exclude", "/a"], "--worm-retention and --worm-exclude")):
         with pytest.raises(SystemExit) as e:
             cli.main(["mount", *args, "/tmp"])
         assert e.value.code == 2
         err = capsys.readouterr().err
-        assert name in err and "nur zusammen mit --worm" in err
+        assert name in err and "only applies together with --worm" in err
