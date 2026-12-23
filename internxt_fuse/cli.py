@@ -24,20 +24,20 @@ def _duration(text: str) -> float:
 
 
 def cmd_login(args) -> int:
-    email = args.email or input("E-Mail: ")
-    password = getpass.getpass("Passwort: ")
+    email = args.email or input("Email: ")
+    password = getpass.getpass("Password: ")
     tfa = None
     if api.needs_2fa(email):
         tfa = input("2FA-Code: ").strip()
     creds = api.login(email, password, tfa)
     creds.save()
-    print(f"Angemeldet als {creds.email}. Zugangsdaten gespeichert in {api.CREDENTIALS_FILE}")
+    print(f"Logged in as {creds.email}. Credentials saved to {api.CREDENTIALS_FILE}")
     return 0
 
 
 def cmd_logout(args) -> int:
     api.CREDENTIALS_FILE.unlink(missing_ok=True)
-    print("Zugangsdaten gelöscht.")
+    print("Credentials deleted.")
     return 0
 
 
@@ -55,7 +55,7 @@ def _daemonize() -> int:
             msg += chunk
         if msg.startswith(b"ok"):
             os._exit(0)
-        print(msg[3:].decode(errors="replace") or "Mount fehlgeschlagen.", file=sys.stderr)
+        print(msg[3:].decode(errors="replace") or "Mount failed.", file=sys.stderr)
         os._exit(1)
     os.close(r)
     os.setsid()
@@ -85,19 +85,19 @@ async def serve(fs: InternxtFS, ignore_permission_errors: bool, report) -> int:
         nursery.start_soon(pyfuse3.main)
         await fs.wait_ready()
         if fs.startup_error is not None:
-            report(False, f"Ungültige Option: {fs.startup_error}")
+            report(False, f"Invalid option: {fs.startup_error}")
             code = 1
             pyfuse3.terminate()
         elif fs.perm_error is not None and not ignore_permission_errors:
-            msg = (f"Rechte-Datei konnte nicht geladen werden: {fs.perm_error}. "
-                   "Mit --ignore-permission-errors trotzdem mounten (dann nur lesend).")
+            msg = (f"Could not load the permissions file: {fs.perm_error}. "
+                   "Use --ignore-permission-errors to mount anyway (read-only).")
             report(False, msg)
             code = 1
             pyfuse3.terminate()
         else:
             if fs.perm_error is not None:
                 logging.getLogger("internxt_fuse").warning(
-                    "Rechte-Datei nicht ladbar, mounte trotzdem NUR LESEND (WORM-Status unbekannt)")
+                    "Permissions file not loadable, mounting anyway READ-ONLY (WORM state unknown)")
             report(True)
     return code
 
@@ -106,14 +106,14 @@ def cmd_mount(args) -> int:
     try:
         creds = api.Credentials.load()
     except FileNotFoundError:
-        print("Nicht angemeldet. Bitte zuerst `internxt-fuse login` ausführen.", file=sys.stderr)
+        print("Not logged in. Please run `internxt-fuse login` first.", file=sys.stderr)
         return 1
     # absolute paths: the daemon chdirs to /
     args.mountpoint = os.path.abspath(args.mountpoint)
     if args.cache_dir:
         args.cache_dir = os.path.abspath(args.cache_dir)
     if not os.path.isdir(args.mountpoint):
-        print(f"Mountpoint {args.mountpoint} ist kein Verzeichnis.", file=sys.stderr)
+        print(f"Mountpoint {args.mountpoint} is not a directory.", file=sys.stderr)
         return 1
 
     status_fd = None
@@ -146,13 +146,13 @@ def cmd_mount(args) -> int:
             opts.add("debug")
         pyfuse3.init(fs, args.mountpoint, opts)
     except BaseException as e:
-        _report(status_fd, False, f"Mount fehlgeschlagen: {e}")
+        _report(status_fd, False, f"Mount failed: {e}")
         raise
     code = 0
     try:
         code = trio.run(serve, fs, args.ignore_permission_errors, lambda ok, text="": _report(status_fd, ok, text))
         if code:
-            print(f"Mount abgebrochen (Exit-Code {code}); Details im Log.", file=sys.stderr)
+            print(f"Mount aborted (exit code {code}); see the log for details.", file=sys.stderr)
     except KeyboardInterrupt:
         pass
     finally:
@@ -163,40 +163,40 @@ def cmd_mount(args) -> int:
 
 
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(prog="internxt-fuse", description="Internxt Drive als FUSE-Dateisystem einhängen")
+    p = argparse.ArgumentParser(prog="internxt-fuse", description="Mount Internxt Drive as a FUSE filesystem")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
-    lg = sub.add_parser("login", help="bei Internxt anmelden")
+    lg = sub.add_parser("login", help="log in to Internxt")
     lg.add_argument("--email")
     lg.set_defaults(func=cmd_login)
-    sub.add_parser("logout", help="gespeicherte Zugangsdaten löschen").set_defaults(func=cmd_logout)
-    m = sub.add_parser("mount", help="Drive einhängen (läuft danach im Hintergrund; Aushängen mit fusermount3 -u)")
-    m.add_argument("-f", "--foreground", action="store_true", help="im Vordergrund bleiben (Strg+C hängt aus)")
-    m.add_argument("--log-file", help="Logdatei im Hintergrundbetrieb (Standard: ~/.config/internxt-fuse/mount.log)")
+    sub.add_parser("logout", help="delete the stored credentials").set_defaults(func=cmd_logout)
+    m = sub.add_parser("mount", help="mount the Drive (then keeps running in the background; unmount with fusermount3 -u)")
+    m.add_argument("-f", "--foreground", action="store_true", help="stay in the foreground (Ctrl+C unmounts)")
+    m.add_argument("--log-file", help="log file when running in the background (default: ~/.config/internxt-fuse/mount.log)")
     m.add_argument("mountpoint")
-    m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
-    m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")
+    m.add_argument("--cache-dir", help="directory for local write caches")
+    m.add_argument("--dir-ttl", type=float, default=30.0, help="seconds directory listings are cached")
     m.add_argument("--worm", action="store_true",
-                   help="WORM aktivieren: Eine Datei wird für eine feste Dauer gesperrt, sobald niemand mehr "
-                        "Schreibrechte hat (chmod a-w). Ohne diese Option entstehen keine neuen Sperren; bereits "
-                        "gesperrte Dateien bleiben bis zum Ablauf gesperrt.")
-    m.add_argument("--worm-retention", default=None, type=_duration, metavar="DAUER",
-                   help=f"nur mit --worm: Dauer der Sperre. Zahl + s, min, h, d, w oder y (y = 365 Tage), "
-                        f"Standard {DEFAULT_RETENTION}. Das Ablaufdatum wird beim Sperren festgeschrieben.")
-    m.add_argument("--worm-exclude", action="append", default=[], metavar="PFAD",
-                   help="nur mit --worm: Drive-Ordner (z. B. /Projekte/git), in dem keine neuen WORM-Sperren entstehen; wiederholbar, "
-                        "schließt Unterordner ein, gilt nur für diesen Mount. Bereits gesperrte Dateien bleiben bis zum "
-                        "Ablauf gesperrt.")
+                   help="enable WORM: a file is locked for a fixed time as soon as nobody has write permission "
+                        "any more (chmod a-w). Without this option no new locks are created; files that are "
+                        "already locked stay locked until they expire.")
+    m.add_argument("--worm-retention", default=None, type=_duration, metavar="DURATION",
+                   help=f"only with --worm: how long a file stays locked. Number + s, min, h, d, w or y "
+                        f"(y = 365 days), default {DEFAULT_RETENTION}. The end date is fixed when the file is locked.")
+    m.add_argument("--worm-exclude", action="append", default=[], metavar="PATH",
+                   help="only with --worm: Drive folder (e.g. /projects/git) in which no new WORM locks are "
+                        "created; repeatable, includes subfolders, applies to this mount only. Files that are "
+                        "already locked stay locked until they expire.")
     m.add_argument("--ignore-permission-errors", action="store_true",
-                   help="auch mounten, wenn die Rechte-Datei nicht geladen werden kann (dann nur lesend)")
+                   help="mount even if the permissions file cannot be loaded (then read-only)")
     m.add_argument("--allow-other", action="store_true")
     m.add_argument("--debug-fuse", action="store_true")
     m.set_defaults(func=cmd_mount)
     args = p.parse_args(argv)
     if args.cmd == "mount" and not args.worm and (args.worm_retention is not None or args.worm_exclude):
-        used = " und ".join(o for o, v in (("--worm-retention", args.worm_retention is not None),
+        used = " and ".join(o for o, v in (("--worm-retention", args.worm_retention is not None),
                                             ("--worm-exclude", bool(args.worm_exclude))) if v)
-        p.error(f"{used} gilt nur zusammen mit --worm (WORM ist ohne diese Option nicht aktiv)")
+        p.error(f"{used} only applies together with --worm (WORM is not active without it)")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     sys.exit(args.func(args))

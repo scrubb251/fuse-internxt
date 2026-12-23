@@ -62,7 +62,7 @@ def live(tmp_path):
 
 def test_real_account_roundtrip(live):
     live.mkdir()
-    small, big = b"Hallo Internxt\n", os.urandom(5 * 1024 * 1024 + 7)
+    small, big = b"Hello Internxt\n", os.urandom(5 * 1024 * 1024 + 7)
     (live / "small.txt").write_bytes(small)
     (live / "big.bin").write_bytes(big)
     assert (live / "small.txt").read_bytes() == small

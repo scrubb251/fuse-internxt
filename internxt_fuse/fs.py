@@ -233,11 +233,11 @@ class InternxtFS(pyfuse3.Operations):
         node = self.nodes[pyfuse3.ROOT_INODE]
         parts = [p for p in path.split("/") if p]
         if not parts:
-            raise ValueError("--worm-exclude darf nicht der Wurzelordner sein (WORM ganz abschalten: --worm weglassen)")
+            raise ValueError("--worm-exclude must not be the root folder (to switch WORM off completely, omit --worm)")
         for part in parts:
             ino = (await self._children(node)).get(part)
             if ino is None or self.nodes[ino].kind != "dir":
-                raise ValueError(f"Ausnahmeordner {path!r} existiert nicht im Drive")
+                raise ValueError(f"Excluded folder {path!r} does not exist in the Drive")
             node = self.nodes[ino]
         return node
 
