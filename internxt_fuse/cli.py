@@ -135,7 +135,7 @@ def cmd_mount(args) -> int:
     client = None
     try:
         client = api.InternxtAPI(creds)
-        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_retention=args.worm_retention,
+        fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_retention=(args.worm_retention or parse_duration(DEFAULT_RETENTION)) if args.worm else 0,
                         worm_exclude=args.worm_exclude)
         opts = set(pyfuse3.default_options)
         opts.add("fsname=internxt")
@@ -176,12 +176,15 @@ def main(argv=None) -> None:
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="Verzeichnis für lokale Schreib-Caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="Sekunden, die Ordnerlisten gecacht werden")
-    m.add_argument("--worm-retention", default=DEFAULT_RETENTION, type=_duration, metavar="DAUER",
-                   help="WORM: Dauer, für die eine Datei gesperrt bleibt, sobald niemand mehr Schreibrechte hat "
-                        "(chmod a-w). Zahl + s, min, h, d, w oder y (y = 365 Tage), Standard 2y; 0 schaltet WORM aus. "
-                        "Das Ablaufdatum wird beim Sperren festgeschrieben.")
+    m.add_argument("--worm", action="store_true",
+                   help="WORM aktivieren: Eine Datei wird für eine feste Dauer gesperrt, sobald niemand mehr "
+                        "Schreibrechte hat (chmod a-w). Ohne diese Option entstehen keine neuen Sperren; bereits "
+                        "gesperrte Dateien bleiben bis zum Ablauf gesperrt.")
+    m.add_argument("--worm-retention", default=None, type=_duration, metavar="DAUER",
+                   help=f"nur mit --worm: Dauer der Sperre. Zahl + s, min, h, d, w oder y (y = 365 Tage), "
+                        f"Standard {DEFAULT_RETENTION}. Das Ablaufdatum wird beim Sperren festgeschrieben.")
     m.add_argument("--worm-exclude", action="append", default=[], metavar="PFAD",
-                   help="Drive-Ordner (z. B. /Projekte/git), in dem keine neuen WORM-Sperren entstehen; wiederholbar, "
+                   help="nur mit --worm: Drive-Ordner (z. B. /Projekte/git), in dem keine neuen WORM-Sperren entstehen; wiederholbar, "
                         "schließt Unterordner ein, gilt nur für diesen Mount. Bereits gesperrte Dateien bleiben bis zum "
                         "Ablauf gesperrt.")
     m.add_argument("--ignore-permission-errors", action="store_true",
@@ -190,6 +193,10 @@ def main(argv=None) -> None:
     m.add_argument("--debug-fuse", action="store_true")
     m.set_defaults(func=cmd_mount)
     args = p.parse_args(argv)
+    if args.cmd == "mount" and not args.worm and (args.worm_retention is not None or args.worm_exclude):
+        used = " und ".join(o for o, v in (("--worm-retention", args.worm_retention is not None),
+                                            ("--worm-exclude", bool(args.worm_exclude))) if v)
+        p.error(f"{used} gilt nur zusammen mit --worm (WORM ist ohne diese Option nicht aktiv)")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     sys.exit(args.func(args))

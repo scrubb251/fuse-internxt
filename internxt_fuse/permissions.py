@@ -38,13 +38,11 @@ _UNITS = {"s": 1, "min": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "y": 365 * 8
 
 
 def parse_duration(text: str) -> float:
-    """'2y', '18mo' is not supported; accepted: <number><s|min|h|d|w|y> (y = 365 days) or '0' (WORM off)."""
+    """Accepted: <number><s|min|h|d|w|y> (y = 365 days), e.g. '2y', '90d', '12h'."""
     t = text.strip().lower()
-    if t == "0":
-        return 0.0
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|min|h|d|w|y)", t)
     if not m or float(m.group(1)) <= 0:
-        raise ValueError(f"ungültige Dauer {text!r} (erlaubt: Zahl + s, min, h, d, w oder y, z. B. 2y, 90d; 0 = WORM aus)")
+        raise ValueError(f"ungültige Dauer {text!r} (erlaubt: Zahl + s, min, h, d, w oder y, z. B. 2y, 90d)")
     return float(m.group(1)) * _UNITS[m.group(2)]
 
 

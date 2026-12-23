@@ -90,7 +90,7 @@ class InternxtFS(pyfuse3.Operations):
         self.worm_exclude_paths = worm_exclude or []  # folders (with subfolders) where no NEW locks are created
         self.worm_excluded: set[str] = set()  # their uuids, resolved at startup; per mount, not persisted
         self.startup_error: Exception | None = None
-        self.worm_retention = worm_retention  # seconds a file stays locked; 0 switches WORM off
+        self.worm_retention = worm_retention  # seconds a file stays locked; 0 = WORM not enabled (no new locks)
         self.now = time.time  # replaceable clock (tests)
         self.readonly = False  # set when the permissions (and thus WORM flags) could not be loaded
         self.dir_ttl = dir_ttl
@@ -233,7 +233,7 @@ class InternxtFS(pyfuse3.Operations):
         node = self.nodes[pyfuse3.ROOT_INODE]
         parts = [p for p in path.split("/") if p]
         if not parts:
-            raise ValueError("--worm-exclude darf nicht der Wurzelordner sein (WORM ganz abschalten: --worm-retention 0)")
+            raise ValueError("--worm-exclude darf nicht der Wurzelordner sein (WORM ganz abschalten: --worm weglassen)")
         for part in parts:
             ino = (await self._children(node)).get(part)
             if ino is None or self.nodes[ino].kind != "dir":

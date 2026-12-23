@@ -159,12 +159,21 @@ def test_expiry_is_fixed_at_lock_time_and_survives_remount_with_other_retention(
 
 
 @needs_fuse
-def test_retention_zero_switches_worm_off(tmp_path, mock):
-    with mounted(tmp_path, mock, worm_retention=0) as (mp, fs, run):
+def test_worm_not_enabled_creates_no_locks_but_existing_locks_hold(tmp_path, mock, clock):
+    with mounted(tmp_path, mock, "m1", worm_retention=HOUR) as (mp, fs, run):  # --worm
+        fs.now = clock
+        (mp / "old.txt").write_text("old")
+        os.chmod(mp / "old.txt", 0o444)
+    with mounted(tmp_path, mock, "m2", worm_retention=0) as (mp, fs, run):  # mounted without --worm
+        fs.now = clock
         (mp / "o.txt").write_text("o")
         os.chmod(mp / "o.txt", 0o444)
-        (mp / "o.txt").unlink()
-        assert locks(mock) == {}
+        (mp / "o.txt").unlink()  # no new lock
+        assert len(locks(mock)) == 1
+        eperm(lambda: os.unlink(mp / "old.txt"))  # but the old one holds until it expires
+        eperm(lambda: open(mp / "old.txt", "w"))
+        clock.advance(HOUR + 1)
+        (mp / "old.txt").unlink()
 
 
 @needs_fuse
@@ -237,7 +246,7 @@ def test_unknown_or_root_exclude_fails_startup(tmp_path, mock):
     with mounted(tmp_path, mock, worm_exclude=["/gibt-es-nicht"]) as (mp, fs, run):
         assert fs.startup_error is not None and "gibt-es-nicht" in str(fs.startup_error)
     with mounted(tmp_path, mock, "m2", worm_exclude=["/"]) as (mp, fs, run):
-        assert fs.startup_error is not None and "worm-retention 0" in str(fs.startup_error)
+        assert fs.startup_error is not None and "--worm weglassen" in str(fs.startup_error)
 
 
 @needs_fuse
@@ -266,12 +275,23 @@ def test_malformed_lock_dates_are_a_load_error(tmp_path, mock):
 
 @pytest.mark.parametrize("text,seconds", [("2y", 2 * 365 * 86400), ("90d", 90 * 86400), ("12h", 43200),
                                           ("30min", 1800), ("2w", 14 * 86400), ("45s", 45), ("0.5y", 182.5 * 86400),
-                                          (" 3D ", 3 * 86400), ("0", 0)])
+                                          (" 3D ", 3 * 86400)])
 def test_parse_duration(text, seconds):
     assert parse_duration(text) == seconds
 
 
-@pytest.mark.parametrize("text", ["", "y", "2", "-1d", "2 years", "0d", "1mo", "abc"])
+@pytest.mark.parametrize("text", ["", "y", "2", "-1d", "2 years", "0", "0d", "1mo", "abc"])
 def test_parse_duration_rejects_garbage(text):
     with pytest.raises(ValueError):
         parse_duration(text)
+
+
+def test_cli_requires_worm_flag_for_its_options(capsys):
+    from internxt_fuse import cli
+    for args, name in ((["--worm-retention", "1y"], "--worm-retention"), (["--worm-exclude", "/a"], "--worm-exclude"),
+                       (["--worm-retention", "1y", "--worm-exclude", "/a"], "--worm-retention und --worm-exclude")):
+        with pytest.raises(SystemExit) as e:
+            cli.main(["mount", *args, "/tmp"])
+        assert e.value.code == 2
+        err = capsys.readouterr().err
+        assert name in err and "nur zusammen mit --worm" in err
