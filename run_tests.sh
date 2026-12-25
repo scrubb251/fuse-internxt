@@ -4,6 +4,7 @@
 #   ./run_tests.sh                  everything
 #   ./run_tests.sh tests/test_worm.py [more files...]   only these files
 #   PYTEST_ARGS="-x -k chmod" ./run_tests.sh             extra pytest options
+#   Live test (optional, real account): asked interactively, or set INXT_TEST_EMAIL / INXT_TEST_PASSWORD [/ INXT_TEST_TFA]
 #
 # Needs python3 and (for the FUSE tests) fuse3 + libfuse3-dev, see README. Creates .venv on first run.
 # Files run one after the other because pyfuse3 supports only one mount per process.
@@ -26,6 +27,28 @@ if command -v npm >/dev/null && command -v node >/dev/null && [ ! -d tests/ref/n
 fi
 if [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ] || ! command -v fusermount3 >/dev/null; then
   echo "!! /dev/fuse or fusermount3 not usable: the FUSE tests will be skipped"
+fi
+
+# Optional live test against a real Internxt account (tests/live). Values already in the environment
+# are used as they are. Otherwise they are asked for here (password hidden) when a terminal is
+# available and the live test is part of this run; an empty e-mail skips the live test. Nothing is stored:
+# the variables exist only for this script run.
+want_live=1
+if [ $# -gt 0 ]; then want_live=0; for a in "$@"; do case "$a" in tests/live*) want_live=1;; esac; done; fi
+if [ $want_live -eq 1 ] && [ -z "${INXT_TEST_EMAIL:-}" ] && [ -t 0 ] && [ -t 1 ]; then
+  echo
+  echo "Optional live test against a REAL Internxt account (use a throw-away test account)."
+  read -r -p "Test account e-mail (empty = skip live test): " INXT_TEST_EMAIL
+  if [ -n "$INXT_TEST_EMAIL" ]; then
+    read -rs -p "Password: " INXT_TEST_PASSWORD; echo
+    if [ -z "$INXT_TEST_PASSWORD" ]; then
+      echo "No password given, skipping live test."; INXT_TEST_EMAIL=""; INXT_TEST_PASSWORD=""
+    elif [ -z "${INXT_TEST_TFA:-}" ] && INXT_TEST_EMAIL="$INXT_TEST_EMAIL" .venv/bin/python -c \
+        "import os,sys; from internxt_fuse import api; sys.exit(0 if api.needs_2fa(os.environ['INXT_TEST_EMAIL']) else 1)" 2>/dev/null; then
+      read -r -p "2FA code (the account uses 2FA): " INXT_TEST_TFA
+    fi
+  fi
+  export INXT_TEST_EMAIL INXT_TEST_PASSWORD INXT_TEST_TFA
 fi
 
 if [ $# -gt 0 ]; then files=("$@"); else files=(tests/test_*.py tests/live/test_live.py); fi

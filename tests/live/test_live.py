@@ -1,6 +1,6 @@
 """OPTIONAL smoke test against a REAL Internxt account (skipped unless credentials are given).
 
-    INXT_TEST_EMAIL=... INXT_TEST_PASSWORD=... [INXT_TEST_TFA=123456] ./run_tests.sh tests/live
+    ./run_tests.sh tests/live        (asks for the values), or set INXT_TEST_EMAIL / INXT_TEST_PASSWORD [/ INXT_TEST_TFA]
 
 Use a throw-away test account. Everything happens in a folder `internxt-fuse-live-<random>` in the
 Drive root, which is moved to the trash at the end. Permissions are not touched, so the hidden
