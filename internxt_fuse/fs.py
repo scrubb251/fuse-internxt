@@ -27,6 +27,8 @@ import trio
 from .api import InternxtError, join_name
 from .permissions import META_MODE, META_NAME, PermissionStore, Perm
 
+TRASH_GRACE = 120.0  # seconds a just-trashed entry stays hidden even if the server still lists it
+
 log = logging.getLogger("internxt_fuse")
 
 READAHEAD = 4 * 1024 * 1024
@@ -114,6 +116,7 @@ class InternxtFS(pyfuse3.Operations):
         self.open_files: dict[int, OpenFile] = {}  # by inode; fh == inode
         self.dir_handles: dict[int, list[tuple[str, int]]] = {}
         self.next_dh = 1
+        self._trashed: dict[str, float] = {}  # uuid -> monotonic time we trashed it (see TRASH_GRACE)
 
     # ------------------------------------------------------------------ util
 
@@ -147,6 +150,15 @@ class InternxtFS(pyfuse3.Operations):
             folders, files = await self.api.list_folder(d.uuid)
         except Exception as e:
             raise _err(e)
+        now = time.monotonic()
+        self._trashed = {u: t for u, t in self._trashed.items() if now - t < TRASH_GRACE}
+
+        def gone(item: dict) -> bool:
+            # the listing can lag behind a trash call and still return the entry for a moment
+            return item.get("uuid") in self._trashed or item.get("status") in ("TRASHED", "DELETED")
+
+        folders = [f for f in folders if not gone(f)]
+        files = [f for f in files if not gone(f)]
         kids: dict[str, int] = {}
         for f in folders:
             name = f.get("plainName") or f.get("name")
@@ -514,6 +526,7 @@ class InternxtFS(pyfuse3.Operations):
                 await self.api.trash(n.uuid, "folder" if kind == "dir" else "file")
             except Exception as e:
                 raise _err(e)
+            self._trashed[n.uuid] = time.monotonic()
             self.by_uuid.pop(n.uuid, None)
             self.perms.discard(n.uuid)
         parent.children.pop(n.name, None)

@@ -86,3 +86,14 @@ def test_statfs_and_unicode_names(mount):
     assert st.f_blocks > 0
     (mp / "Über größe.txt").write_text("ä")
     assert "Über größe.txt" in os.listdir(mp)
+
+
+def test_trashed_entries_stay_hidden_while_server_listing_lags(mount):
+    mp, mock = mount
+    mock.stale_trash_listing = True
+    (mp / "gone").mkdir()
+    (mp / "gone.txt").write_text("x")
+    (mp / "gone").rmdir()
+    (mp / "gone.txt").unlink()
+    assert os.listdir(mp) == []
+    assert not (mp / "gone").exists()
