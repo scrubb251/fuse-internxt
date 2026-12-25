@@ -119,11 +119,11 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
 ## Known gaps / next steps
 
 - [x] **1. Test against a real account** (login, upload, download): `tests/live/test_live.py` passes against a real
-  account. Not covered by it: files over 100 MB (multipart) and accounts with 2FA only via `INXT_TEST_TFA`.
+  account. Large files (several GB, multipart) were also tried manually against the real service.
 - [ ] **2. Legacy files** (format v1, without `version`) are not read; they are refused with a clear error message. Deliberate limitation.
 - [ ] **3. Large files:** writing is whole-file (needs a local cache, and there is no message when the disk is too small),
   and a changed file is always re-uploaded completely. Multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`,
-  default 4); this is tested against the mock, not yet against the real service with files over 100 MB.
+  default 4).
 - [x] **4. Token refresh** (`/users/cli/refresh`) is verified against the real service by the live test. With an
   already expired token a new `login` is required (expected behaviour).
 - [ ] **5. Conflict handling** for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
