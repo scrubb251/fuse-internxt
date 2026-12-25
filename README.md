@@ -135,4 +135,4 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
 
 ## License
 
-Copyright (c) 2026 scrubb251. Licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)](https://creativecommons.org/licenses/by-nc-sa/4.0/); see [LICENSE](LICENSE). Commercial use is not permitted.
+Copyright (C) 2026 scrubb251. Licensed under the [GNU Affero General Public License v3.0 or later](https://www.gnu.org/licenses/agpl-3.0.html) (AGPL-3.0-or-later); see [LICENSE](LICENSE).
