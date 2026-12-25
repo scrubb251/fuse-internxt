@@ -69,6 +69,11 @@ def _ts(item: dict) -> float:
     return time.time()
 
 
+def _valid_name(name) -> bool:
+    """Names come from the server: reject anything the kernel/FUSE cannot represent safely."""
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\0" not in name
+
+
 def _err(e: Exception) -> pyfuse3.FUSEError:
     if isinstance(e, pyfuse3.FUSEError):
         return e
@@ -145,9 +150,16 @@ class InternxtFS(pyfuse3.Operations):
         kids: dict[str, int] = {}
         for f in folders:
             name = f.get("plainName") or f.get("name")
+            if not _valid_name(name):
+                log.warning("ignoring folder with invalid name %r", name)
+                continue
             kids[name] = self._upsert(d, "dir", name, f["uuid"], f).inode
         for f in files:
-            name = join_name(f.get("plainName") or f.get("name"), f.get("type"))
+            base = f.get("plainName") or f.get("name")
+            name = join_name(base, f.get("type")) if isinstance(base, str) else None
+            if not _valid_name(name):
+                log.warning("ignoring file with invalid name %r", name)
+                continue
             kids[name] = self._upsert(d, "file", name, f["uuid"], f).inode
         # keep local files that are not uploaded yet
         for name, ino in (d.children or {}).items():
