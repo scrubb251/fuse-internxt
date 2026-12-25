@@ -127,7 +127,7 @@ class PermissionStore:
         data = json.loads(raw)
         if data.get("version") not in (1, 2):
             raise ValueError(f"unsupported permissions file version {data.get('version')!r}")
-        self.entries = {u: (int(e["mode"], 8) & 0o7777, int(e["uid"]), int(e["gid"]))
+        self.entries = {u: (int(e["mode"], 8) & 0o1777, int(e["uid"]), int(e["gid"]))
                         for u, e in data["entries"].items()}
         self.locked = {u: (str(e["at"]), str(e["until"])) for u, e in data.get("locked", {}).items()}
         for at, until in self.locked.values():

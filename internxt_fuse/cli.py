@@ -16,6 +16,12 @@ from .fs import InternxtFS
 from .permissions import DEFAULT_RETENTION, parse_duration
 
 
+def _quiet_http_loggers() -> None:
+    """httpx logs every request URL at INFO, including signed storage URLs: keep them out of the log."""
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def _duration(text: str) -> float:
     try:
         return parse_duration(text)
@@ -136,6 +142,7 @@ def cmd_mount(args) -> int:
         os.dup2(log_fd, 2)
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, force=True,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        _quiet_http_loggers()
 
     client = None
     try:
@@ -144,6 +151,7 @@ def cmd_mount(args) -> int:
                         worm_exclude=args.worm_exclude)
         opts = set(pyfuse3.default_options)
         opts.add("fsname=internxt")
+        opts.update({"nosuid", "nodev"})  # never honour setuid bits/device nodes from the stored modes
         opts.add("default_permissions")  # kernel enforces the modes/owners kept by the filesystem
         if args.allow_other:
             opts.add("allow_other")
@@ -207,4 +215,5 @@ def main(argv=None) -> None:
         p.error(f"{used} only applies together with --worm (WORM is not active without it)")
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    _quiet_http_loggers()
     sys.exit(args.func(args))
