@@ -22,6 +22,57 @@ mkdir ~/internxt && internxt-fuse mount ~/internxt
 The credentials (JWT + decrypted mnemonic) are stored in `~/.config/internxt-fuse/credentials.json` (mode 0600).
 The password itself is never stored.
 
+## Command reference
+
+```
+internxt-fuse [-v] <command> [options]
+```
+
+### Global option
+
+| Option | Description |
+|---|---|
+| `-v`, `--verbose` | Debug logging. Must be placed **before** the command, e.g. `internxt-fuse -v mount ~/internxt`. |
+| `-h`, `--help` | Show help; also available per command (`internxt-fuse mount --help`). |
+
+### `login`
+
+Logs in and stores the credentials in `~/.config/internxt-fuse/credentials.json`.
+
+| Option | Description |
+|---|---|
+| `--email EMAIL` | Email address. If omitted, you are prompted for it. The password (and the 2FA code, if enabled) is always asked interactively. |
+
+### `logout`
+
+Deletes the stored credentials. Takes no options.
+
+### `mount MOUNTPOINT`
+
+Mounts the Drive. By default the process forks into the background and only returns (exit code 0) once the mount is usable; on failure it prints the reason and exits with 1.
+
+| Option | Default | Description |
+|---|---|---|
+| `MOUNTPOINT` | (required) | Existing, empty directory to mount on. |
+| `-f`, `--foreground` | off | Stay in the foreground; Ctrl+C unmounts. |
+| `--log-file PATH` | `~/.config/internxt-fuse/mount.log` | Log file when running in the background. Ignored with `-f` (logs go to the terminal). |
+| `--cache-dir DIR` | system default | Directory for the local write caches (files are cached whole before upload). |
+| `--dir-ttl SECONDS` | `30` | How long directory listings are cached. Changes made by other clients become visible after this time. |
+| `--worm` | off | Enable WORM: a file is locked for a fixed time as soon as nobody has write permission any more (`chmod a-w`). Without it no new locks are created; existing locks stay until they expire. See the WORM row below. |
+| `--worm-retention DURATION` | `2y` | Only with `--worm`: how long a file stays locked. Number + `s`, `min`, `h`, `d`, `w` or `y` (y = 365 days), e.g. `90d`. |
+| `--worm-exclude PATH` | none | Only with `--worm`: Drive folder (e.g. `/projects/git`) in which no new WORM locks are created. Repeatable, includes subfolders, applies to this mount only. |
+| `--ignore-permission-errors` | off | Mount even if the permissions file cannot be loaded; the mount is then read-only and the existing file is never overwritten. |
+| `--allow-other` | off | Allow other users to access the mount (needs `user_allow_other` in `/etc/fuse.conf` for non-root). |
+| `--debug-fuse` | off | Enable libfuse debug output (very verbose; combine with `-f`). |
+
+`--worm-retention` and `--worm-exclude` without `--worm` abort with an error.
+
+### Environment
+
+| Variable | Description |
+|---|---|
+| `INXT_GATEWAY` | API gateway, default `https://gateway.internxt.com`. Must be HTTPS (except localhost). |
+
 ## How it works
 
 | Topic | Implementation |
