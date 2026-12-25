@@ -11,16 +11,23 @@ Internxt only ever sees ciphertext.
 
 ```bash
 sudo apt install fuse3 libfuse3-dev pkg-config   # Debian/Ubuntu
+# optionally use a virtual environment
+python -m venv .venv && source .venv/bin/activate
 pip install .                                    # installs pyfuse3, trio, httpx, cryptography
-internxt-fuse login                              # email, password, 2FA code if enabled
-mkdir ~/internxt && internxt-fuse mount ~/internxt
+mkdir ~/internxt && internxt-fuse mount ~/internxt   # asks for email, password, 2FA code if enabled; stores nothing
+# optional, for automatic mounting without a prompt: internxt-fuse login (stores the credentials, see below)
 # returns with exit code 0 once the mount is up; the mount keeps running in the background
 # unmount: fusermount3 -u ~/internxt   (log: ~/.config/internxt-fuse/mount.log)
 # stay in the foreground: internxt-fuse mount -f ~/internxt  (Ctrl+C unmounts)
 ```
 
-The credentials (JWT + decrypted mnemonic) are stored in `~/.config/internxt-fuse/credentials.json` (mode 0600).
-The password itself is never stored.
+Without stored credentials, `mount` asks for them on the terminal before it goes into the background. Token and
+mnemonic then live only in the memory of the background process; nothing is written to disk, not even a refreshed
+token. The password is not needed after the login and is not kept. `internxt-fuse login` instead stores the
+credentials (JWT + decrypted mnemonic) **unencrypted** in `~/.config/internxt-fuse/credentials.json` (mode 0600), so
+that `mount` needs no prompt (e.g. for automatic mounting); `internxt-fuse logout` deletes that file. If stored
+credentials exist, `mount` uses them. Without them and without a terminal, `mount` aborts with a message.
+Note: root can read the process memory, and the memory may end up in swap.
 
 ## Command reference
 
@@ -37,7 +44,7 @@ internxt-fuse [-v] <command> [options]
 
 ### `login`
 
-Logs in and stores the credentials in `~/.config/internxt-fuse/credentials.json`.
+Logs in and stores the credentials unencrypted in `~/.config/internxt-fuse/credentials.json`. Optional: without it, `mount` asks for the login itself.
 
 | Option | Description |
 |---|---|
@@ -55,6 +62,7 @@ Mounts the Drive. By default the process forks into the background and only retu
 |---|---|---|
 | `MOUNTPOINT` | (required) | Existing, empty directory to mount on. |
 | `-f`, `--foreground` | off | Stay in the foreground; Ctrl+C unmounts. |
+| `--email EMAIL` | prompt | Only if no credentials are stored: email for the login prompt (password and 2FA code are always asked). |
 | `--log-file PATH` | `~/.config/internxt-fuse/mount.log` | Log file when running in the background. Ignored with `-f` (logs go to the terminal). |
 | `--cache-dir DIR` | system default | Directory for the local write caches (files are cached whole before upload). |
 | `--dir-ttl SECONDS` | `30` | How long directory listings are cached. Changes made by other clients become visible after this time. |
@@ -123,5 +131,4 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
 - Large files: writing is whole-file (the file is downloaded to the local cache first, so enough free space in `--cache-dir` is needed; if there is not, the open fails with `ENOSPC` and a message in the log), and a changed file is always re-uploaded completely. Multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4) and failed parts are retried (4 tries). Local file I/O runs in worker threads. Interrupted uploads are not resumed.
 - Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
 - Not implemented workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
-- Credentials at rest: token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600).
-  An OS keyring is not used yet.
+- Credentials at rest: if you use `internxt-fuse login`, token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600). An OS keyring is not used yet. Without `login`, `mount` asks for the login and stores nothing (credentials only in process memory).
