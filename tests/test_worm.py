@@ -1,6 +1,7 @@
 """WORM: a file becomes final once nobody has write permission any more (for a fixed retention time)."""
 
 import errno
+import json
 import os
 import stat
 
@@ -307,3 +308,23 @@ def test_cli_requires_worm_flag_for_its_options(capsys):
         assert e.value.code == 2
         err = capsys.readouterr().err
         assert name in err and "only applies together with --worm" in err
+
+
+# ---- two mounts of the same Drive ------------------------------------------
+
+@needs_fuse
+def test_locks_saved_by_another_mount_are_not_overwritten(worm, clock):
+    from tests.test_permissions import _plant_meta
+    mp, fs, run, mock = worm
+    (mp / "a.txt").write_text("a")
+    os.chmod(mp / "a.txt", 0o444)
+    assert len(locks(mock)) == 1
+    # another mount saves its own lock meanwhile (new network object behind the same Drive entry)
+    meta = next(f for f in mock.files.values() if f["plainName"] + "." + f["type"] == META_NAME)
+    other = {"version": 2, "entries": {}, "locked": {"other-file-uuid": {"at": "2026-12-25T00:00:00Z",
+                                                                           "until": "2099-01-01T00:00:00Z"}}}
+    planted = _plant_meta(mock, json.dumps(other).encode())
+    meta["fileId"] = mock.files.pop(planted)["fileId"]
+    (mp / "b.txt").write_text("b")
+    os.chmod(mp / "b.txt", 0o444)
+    assert len(locks(mock)) == 3 and "other-file-uuid" in locks(mock)

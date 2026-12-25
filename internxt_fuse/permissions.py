@@ -102,6 +102,21 @@ class PermissionStore:
         for uuid in [u for u, (_, until) in self.locked.items() if now >= from_iso(until)]:
             del self.locked[uuid]
 
+    def merge_remote(self, other: "PermissionStore") -> None:
+        """Take over what another mount saved meanwhile, so that saving never drops its locks.
+
+        Locks are united (the later end date wins); permission entries are only added for items
+        this mount knows nothing about. Conflicting entries keep this mount's value."""
+        for uuid, (at, until) in other.locked.items():
+            mine = self.locked.get(uuid)
+            if mine is None or from_iso(until) > from_iso(mine[1]):
+                self.locked[uuid] = (at, until)
+                self.dirty = True
+        for uuid, perm in other.entries.items():
+            if uuid not in self.entries:
+                self.entries[uuid] = perm
+                self.dirty = True
+
     def dumps(self) -> bytes:
         entries = {u: {"mode": f"{m:04o}", "uid": uid, "gid": gid} for u, (m, uid, gid) in sorted(self.entries.items())}
         return json.dumps({"version": 2, "entries": entries,

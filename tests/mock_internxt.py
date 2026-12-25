@@ -157,14 +157,14 @@ class MockInternxt:
             if crypto.shard_hash(hashlib.sha256(data).digest()) != shard["hash"]:
                 return httpx.Response(400, json={"error": "hash mismatch"})
             fid = uuidlib.uuid4().hex[:24]
-            self.blobs[fid] = {"index": body["index"], "data": data}
+            self.blobs[fid] = {"index": body["index"], "data": data, "hash": shard["hash"]}
             return httpx.Response(200, json={"id": fid})
         mm = re.match(r"/buckets/\w+/files/(\w+)/info", path)
         if m == "GET" and mm:
             fid = mm.group(1)
             b = self.blobs[fid]
             return httpx.Response(200, json={"index": b["index"], "version": 2, "size": len(b["data"]),
-                                             "shards": [{"index": 0, "size": len(b["data"]), "hash": "",
+                                             "shards": [{"index": 0, "size": len(b["data"]), "hash": b.get("hash") or crypto.shard_hash(hashlib.sha256(b["data"]).digest()),
                                                          "url": f"https://storage.mock/{fid}"}]})
         return httpx.Response(404)
 

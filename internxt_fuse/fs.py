@@ -325,6 +325,22 @@ class InternxtFS(pyfuse3.Operations):
             self.perm_error = e
             self.perms.loaded_ok = False
 
+    async def _merge_remote_permissions(self) -> None:
+        """Another mount may have saved the permissions file since we loaded it: merge instead of overwriting."""
+        root = self.nodes[pyfuse3.ROOT_INODE]
+        _, files = await self.api.list_folder(root.uuid)
+        item = next((f for f in files
+                     if join_name(f.get("plainName") or f.get("name"), f.get("type")) == META_NAME), None)
+        if item is None or item.get("fileId") == self._meta.get("file_id"):
+            return
+        raw = b"".join([c async for c in self.api.download(item["fileId"])]) if item.get("fileId") else b""
+        if raw.strip():
+            other = PermissionStore(self.uid, self.gid)
+            other.loads(raw)  # unreadable remote file: raises, nothing is overwritten
+            self.perms.merge_remote(other)
+            log.warning("permissions file was changed by another mount; merged its locks")
+        self._meta = {"uuid": item["uuid"], "file_id": item.get("fileId")}
+
     async def flush_permissions(self, strict: bool = False) -> None:
         """Save the permissions file. With strict=True failures are raised instead of retried later."""
         if not self.perms.dirty:
@@ -337,10 +353,11 @@ class InternxtFS(pyfuse3.Operations):
             if not self.perms.dirty:
                 return
             self.perms.dirty = False
-            self.perms.prune(self.now())
-            raw = self.perms.dumps()
             fd, path = tempfile.mkstemp(dir=self.cache_dir)
             try:
+                await self._merge_remote_permissions()
+                self.perms.prune(self.now())
+                raw = self.perms.dumps()
                 with os.fdopen(fd, "wb") as f:
                     f.write(raw)
                 file_id = await self.api.upload(path)

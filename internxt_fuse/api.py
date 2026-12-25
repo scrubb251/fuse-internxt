@@ -305,12 +305,26 @@ class InternxtAPI:
             size = int(shard.get("size") or total)
             s_from, s_to = max(offset, shard_start), min(end, shard_start + size)
             if s_from < s_to:
+                whole = s_from == shard_start and s_to == shard_start + size
                 check_storage_url(shard["url"])
                 rng = {"Range": f"bytes={s_from - shard_start}-{s_to - shard_start - 1}"}
+                got = 0
+                sha = hashlib.sha256() if whole and shard.get("hash") else None
                 async with self._http.stream("GET", shard["url"], headers=rng) as r:
                     _check(r, "download")
+                    if r.status_code != 206 and not whole:
+                        raise InternxtError("download failed: server ignored the Range request")
                     async for chunk in r.aiter_bytes(IO_CHUNK):
+                        got += len(chunk)
+                        if got > s_to - s_from:
+                            raise InternxtError("download failed: server sent more data than requested")
+                        if sha:
+                            sha.update(chunk)
                         yield dec.update(chunk)
+                if got != s_to - s_from:
+                    raise InternxtError(f"download failed: expected {s_to - s_from} bytes, got {got}")
+                if sha and crypto.shard_hash(sha.digest()) != shard["hash"]:
+                    raise InternxtError("download failed: shard hash mismatch (data was modified)")
             shard_start += size
 
     async def upload(self, path: str) -> str | None:

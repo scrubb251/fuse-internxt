@@ -152,3 +152,42 @@ def test_name_splitting():
     assert split_name(".bashrc") == (".bashrc", "")
     assert split_name("README") == ("README", "")
     assert join_name("archive.tar", "gz") == "archive.tar.gz"
+
+
+# ---- download integrity -----------------------------------------------------
+
+def _upload(client, tmp_path, data):
+    async def go():
+        return await client.upload(write(tmp_path, data))
+    return go
+
+
+def test_download_detects_modified_ciphertext(client, mock, tmp_path):
+    data = os.urandom(100_000)
+
+    async def go():
+        fid = await client.upload(write(tmp_path, data))
+        blob = bytearray(mock.blobs[fid]["data"])
+        blob[10] ^= 1  # bit flip at the storage
+        mock.blobs[fid]["data"] = bytes(blob)
+        return await collect(client.download(fid))
+
+    with pytest.raises(InternxtError, match="hash mismatch"):
+        run(client, go)
+
+
+def test_range_download_rejects_server_ignoring_range(client, mock, tmp_path, monkeypatch):
+    data = os.urandom(100_000)
+    orig = mock.transport.handle_async_request
+
+    async def no_range(request):
+        request.headers.pop("range", None)
+        return await orig(request)
+
+    async def go():
+        fid = await client.upload(write(tmp_path, data))
+        monkeypatch.setattr(mock.transport, "handle_async_request", no_range)
+        return await collect(client.download(fid, 5_000, 1_000))
+
+    with pytest.raises(InternxtError, match="Range"):
+        run(client, go)
