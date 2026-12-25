@@ -38,13 +38,14 @@ if [ $# -gt 0 ]; then want_live=0; for a in "$@"; do case "$a" in tests/live*) w
 if [ $want_live -eq 1 ] && [ -z "${INXT_TEST_EMAIL:-}" ] && [ -t 0 ] && [ -t 1 ]; then
   echo
   echo "Optional live test against a REAL Internxt account (use a throw-away test account)."
-  read -r -p "Test account e-mail (empty = skip live test): " INXT_TEST_EMAIL
+  IFS= read -r -p "Test account e-mail (empty = skip live test): " INXT_TEST_EMAIL
+  INXT_TEST_EMAIL="${INXT_TEST_EMAIL//[[:space:]]/}"
   if [ -n "$INXT_TEST_EMAIL" ]; then
-    read -rs -p "Password: " INXT_TEST_PASSWORD; echo
+    IFS= read -rs -p "Password: " INXT_TEST_PASSWORD; echo
     if [ -z "$INXT_TEST_PASSWORD" ]; then
       echo "No password given, skipping live test."; INXT_TEST_EMAIL=""; INXT_TEST_PASSWORD=""
     elif [ -z "${INXT_TEST_TFA:-}" ] && INXT_TEST_EMAIL="$INXT_TEST_EMAIL" .venv/bin/python -c \
-        "import os,sys; from internxt_fuse import api; sys.exit(0 if api.needs_2fa(os.environ['INXT_TEST_EMAIL']) else 1)" 2>/dev/null; then
+        "import os,sys; from internxt_fuse import api; sys.exit(0 if api.needs_2fa(os.environ['INXT_TEST_EMAIL']) else 1)"; then
       read -r -p "2FA code (the account uses 2FA): " INXT_TEST_TFA
     fi
   fi

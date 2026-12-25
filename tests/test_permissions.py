@@ -3,9 +3,12 @@
 import errno
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -99,10 +102,18 @@ def test_meta_file_is_readonly_through_the_mount(tmp_path, mock):
 
 
 @pytest.mark.skipif(os.getuid() != 0, reason="needs root to switch users")
-def test_kernel_enforces_permissions_for_other_users(tmp_path, mock):
-    for d in [tmp_path, *tmp_path.parents]:  # let the unprivileged user traverse to the mountpoint
-        if d != d.parent and str(d).startswith("/tmp"):
-            os.chmod(d, os.stat(d).st_mode | 0o005)
+def test_kernel_enforces_permissions_for_other_users(mock):
+    # The unprivileged user must be able to traverse to the mountpoint, so use a dedicated directory
+    # directly below /tmp instead of pytest's tmp_path (its parents may be private, e.g. under /root).
+    tmp_path = Path(tempfile.mkdtemp(dir="/tmp", prefix="inxt-perm-"))
+    os.chmod(tmp_path, 0o755)
+    try:
+        _kernel_enforces_permissions_for_other_users(tmp_path, mock)
+    finally:
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def _kernel_enforces_permissions_for_other_users(tmp_path, mock):
     with mounted(tmp_path, mock, allow_other=True) as (mp, fs, run):
         (mp / "private.txt").write_text("secret")
         os.chmod(mp / "private.txt", 0o600)
