@@ -158,3 +158,49 @@ def test_cli_mount_refuses_insecure_gateway(tmp_path):
     (tmp_path / "m").mkdir()
     r = _cli(["mount", str(tmp_path / "m")], "http://gateway.example.com", tmp_path)
     assert r.returncode == 1 and "HTTPS" in r.stderr and "Traceback" not in r.stderr
+
+
+# ---- hardening: storage URLs, credentials file, names, permissions file, logging
+
+def test_storage_url_rejects_loopback_http():
+    from internxt_fuse.api import check_storage_url
+    check_storage_url("https://storage.example.com/x")
+    for u in ("http://127.0.0.1:9/x", "http://localhost/x", "http://storage.example.com/x"):
+        with pytest.raises(InternxtError):
+            check_storage_url(u)
+
+
+def test_credentials_file_hardened(tmp_path):
+    import os, stat
+    from internxt_fuse.api import Credentials
+    d = tmp_path / "cfg"
+    d.mkdir(mode=0o755)
+    (tmp_path / "target").write_text("x")
+    (d / "credentials.tmp").symlink_to(tmp_path / "target")  # planted symlink must not be followed
+    c = Credentials("a@b.c", "t", "m", "b", "u", "i", "r")
+    c.save(d / "credentials.json")
+    assert stat.S_IMODE(os.stat(d).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(d / "credentials.json").st_mode) == 0o600
+    assert (tmp_path / "target").read_text() == "x"
+    assert Credentials.load(d / "credentials.json") == c
+
+
+def test_permissions_file_drops_setuid():
+    from internxt_fuse.permissions import PermissionStore
+    s = PermissionStore(1000, 1000)
+    s.loads(b'{"version": 2, "entries": {"u": {"mode": "6755", "uid": 0, "gid": 0}}}')
+    assert s.entries["u"][0] == 0o755
+
+
+def test_invalid_server_names_filtered():
+    from internxt_fuse.fs import _valid_name
+    assert _valid_name("a b.txt")
+    for n in (None, "", ".", "..", "a/b", "a\0b"):
+        assert not _valid_name(n)
+
+
+def test_http_loggers_quiet():
+    import logging
+    from internxt_fuse.cli import _quiet_http_loggers
+    _quiet_http_loggers()
+    assert logging.getLogger("httpx").level == logging.WARNING

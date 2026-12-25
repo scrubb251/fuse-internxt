@@ -54,8 +54,10 @@ class Credentials:
 
     def save(self, path: Path = CREDENTIALS_FILE) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path.parent, 0o700)  # mkdir's mode is ignored for an already existing directory
         tmp = path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp.unlink(missing_ok=True)  # never reuse a leftover file (its mode or a symlink could be wrong)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(asdict(self), f, indent=2)
         os.replace(tmp, path)
@@ -95,14 +97,19 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def check_url(url: str | httpx.URL) -> None:
-    """Raise InternxtError unless the URL is https:// (or http:// to localhost)."""
+def check_url(url: str | httpx.URL, allow_loopback: bool = True) -> None:
+    """Raise InternxtError unless the URL is https:// (or http:// to localhost, if allow_loopback)."""
     parts = urlsplit(str(url))
-    if parts.scheme == "https" or (parts.scheme == "http" and _is_loopback(parts.hostname or "")):
+    if parts.scheme == "https" or (allow_loopback and parts.scheme == "http" and _is_loopback(parts.hostname or "")):
         return
     shown = f"{parts.scheme}://{parts.netloc}{parts.path}"  # no query string: it may carry signed tokens
     raise InternxtError(f"Refusing to use insecure URL {shown!r}: HTTPS is required "
                         "(plain HTTP is only allowed for localhost)")
+
+
+def check_storage_url(url: str) -> None:
+    """Storage URLs are chosen by the server: HTTPS only, no localhost exception (no SSRF to local services)."""
+    check_url(url, allow_loopback=False)
 
 
 def _check_request(request: httpx.Request) -> None:
@@ -298,6 +305,7 @@ class InternxtAPI:
             size = int(shard.get("size") or total)
             s_from, s_to = max(offset, shard_start), min(end, shard_start + size)
             if s_from < s_to:
+                check_storage_url(shard["url"])
                 rng = {"Range": f"bytes={s_from - shard_start}-{s_to - shard_start - 1}"}
                 async with self._http.stream("GET", shard["url"], headers=rng) as r:
                     _check(r, "download")
@@ -318,6 +326,9 @@ class InternxtAPI:
                                  params={"multiparts": parts},
                                  json={"uploads": [{"index": 0, "size": size}]})).json()
         up = start["uploads"][0]
+        for u in [up.get("url"), *(up.get("urls") or [])]:
+            if u:
+                check_storage_url(u)
         enc = crypto.ctr_cipher(key, iv)
         sha = hashlib.sha256()
 
