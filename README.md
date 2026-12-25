@@ -11,6 +11,8 @@ Internxt only ever sees ciphertext.
 
 ```bash
 sudo apt install fuse3 libfuse3-dev pkg-config   # Debian/Ubuntu
+# optionally use a virtual environment
+python -m venv .venv && source .venv/bin/activate
 pip install .                                    # installs pyfuse3, trio, httpx, cryptography
 mkdir ~/internxt && internxt-fuse mount ~/internxt   # asks for email, password, 2FA code if enabled; stores nothing
 # optional, for automatic mounting without a prompt: internxt-fuse login (stores the credentials, see below)
