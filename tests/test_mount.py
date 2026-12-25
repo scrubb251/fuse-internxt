@@ -125,3 +125,20 @@ def test_large_file_roundtrip_with_threaded_io(mount):
     assert p.read_bytes() == bytes(expect)
     os.truncate(p, 1234)
     assert p.read_bytes() == bytes(expect[:1234])
+
+
+def test_failed_upload_is_not_started_again_on_release(mount):
+    mp, mock = mount
+    puts = {"n": 0}
+    orig = mock._storage
+
+    def counting(req):
+        if req.method == "PUT":
+            puts["n"] += 1
+        return orig(req)
+
+    mock._storage = counting
+    mock.fail_uploads = True
+    with pytest.raises(OSError):
+        (mp / "f.bin").write_bytes(b"x" * 1000)  # close() reports the failed upload
+    assert puts["n"] == 1  # flush tried once; release must not upload the same data again
