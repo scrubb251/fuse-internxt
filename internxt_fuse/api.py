@@ -19,6 +19,7 @@ import ipaddress
 from urllib.parse import urlsplit
 
 import httpx
+import trio
 
 from . import crypto
 
@@ -31,6 +32,7 @@ CLIENT_VERSION = "0.1.0"
 MULTIPART_THRESHOLD = 100 * 1024 * 1024
 PART_SIZE = 15 * 1024 * 1024
 IO_CHUNK = 1024 * 1024
+UPLOAD_CONCURRENCY = 4  # parallel parts; memory use is about UPLOAD_CONCURRENCY * PART_SIZE
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "internxt-fuse"
 CREDENTIALS_FILE = CONFIG_DIR / "credentials.json"
@@ -359,12 +361,34 @@ class InternxtAPI:
                 _check(r, "upload")
                 shard = {"uuid": up["uuid"]}
             else:
-                done = []
-                for n, url in enumerate(up["urls"], start=1):
-                    ct = enc.update(f.read(PART_SIZE))
-                    sha.update(ct)
-                    r = _check(await self._http.put(url, content=ct), f"upload part {n}")
-                    done.append({"PartNumber": n, "ETag": r.headers["etag"]})
+                # CTR encryption and the shard hash must run in file order, so parts are
+                # read/encrypted sequentially here while the PUTs run concurrently. The
+                # limiter bounds the number of encrypted parts held in memory; the first
+                # failing part cancels the nursery and with it all other uploads.
+                limiter = trio.CapacityLimiter(max(1, UPLOAD_CONCURRENCY))
+                done: dict[int, dict] = {}
+
+                async def put_part(n: int, url: str, ct: bytes) -> None:
+                    try:
+                        r = _check(await self._http.put(url, content=ct), f"upload part {n}")
+                        done[n] = {"PartNumber": n, "ETag": r.headers["etag"]}
+                    finally:
+                        limiter.release_on_behalf_of(n)
+
+                try:
+                    async with trio.open_nursery() as nursery:
+                        for n, url in enumerate(up["urls"], start=1):
+                            await limiter.acquire_on_behalf_of(n)
+                            try:
+                                ct = enc.update(f.read(PART_SIZE))
+                                sha.update(ct)
+                            except BaseException:
+                                limiter.release_on_behalf_of(n)
+                                raise
+                            nursery.start_soon(put_part, n, url, ct)
+                except BaseExceptionGroup as eg:
+                    raise eg.exceptions[0] from None  # callers expect the plain InternxtError
+                done = [done[n] for n in sorted(done)]
                 shard = {"uuid": up["uuid"], "UploadId": up["UploadId"], "parts": done}
 
         shard["hash"] = crypto.shard_hash(sha.digest())

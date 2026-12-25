@@ -66,6 +66,51 @@ def test_multipart_upload(client, mock, tmp_path, monkeypatch):
     assert len(starts) == 1
 
 
+def _track_puts(client, fail_part=None):
+    """Wrap client._http.put to record peak concurrency of part uploads."""
+    orig = client._http.put
+    state = {"now": 0, "peak": 0, "n": 0}
+
+    async def put(url, *a, **kw):
+        state["n"] += 1
+        me = state["n"]
+        state["now"] += 1
+        state["peak"] = max(state["peak"], state["now"])
+        try:
+            await trio.sleep(0.02)
+            if me == fail_part:
+                raise api_mod.InternxtError("boom")
+            return await orig(url, *a, **kw)
+        finally:
+            state["now"] -= 1
+
+    client._http.put = put
+    return state
+
+
+def test_multipart_upload_runs_parts_in_parallel(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(api_mod, "MULTIPART_THRESHOLD", 500_000)
+    monkeypatch.setattr(api_mod, "PART_SIZE", 100_000)
+    monkeypatch.setattr(api_mod, "UPLOAD_CONCURRENCY", 3)
+    data = os.urandom(1_234_567)  # 13 parts
+    state = _track_puts(client)
+
+    async def go():
+        fid = await client.upload(write(tmp_path, data))
+        return await collect(client.download(fid))
+
+    assert run(client, go) == data
+    assert 1 < state["peak"] <= 3
+
+
+def test_multipart_upload_failure_aborts(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(api_mod, "MULTIPART_THRESHOLD", 500_000)
+    monkeypatch.setattr(api_mod, "PART_SIZE", 100_000)
+    _track_puts(client, fail_part=2)
+    with pytest.raises(api_mod.InternxtError):
+        run(client, lambda: client.upload(write(tmp_path, os.urandom(1_234_567))))
+
+
 def test_range_downloads_match_plaintext(client, tmp_path):
     data = os.urandom(1_000_000)
 
