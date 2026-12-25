@@ -112,7 +112,7 @@ The FUSE tests need `fuse3`, `libfuse3-dev` and `/dev/fuse` (they are skipped ot
 | `test_worm.py` | WORM: locking via chmod/create, enforcement even as root, expiry, fixed end date across remounts, excluded folders, duration parser |
 | `test_security.py` | HTTPS enforcement (gateway, storage URLs, redirects, login), localhost exception, no certificate-check bypass, no leaked query strings |
 | `test_cli.py` | real processes: background mount with exit code 0, abort with 1, unmount |
-| `live/test_live.py` | **optional**, against a real account (`INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); has not been run against a real account yet |
+| `live/test_live.py` | **optional**, against a real account (`run_tests.sh` asks for e-mail, password and, if needed, a 2FA code on a terminal, nothing is stored; or set `INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); has not been run against a real account yet |
 
 The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes and multipart ETags like the real server.
 
