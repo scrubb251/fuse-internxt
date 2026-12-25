@@ -118,18 +118,9 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
 
 ## Known gaps / next steps
 
-- [x] **1. Test against a real account** (login, upload, download): `tests/live/test_live.py` passes against a real
-  account. Large files (several GB, multipart) were also tried manually against the real service.
-- [ ] **2. Legacy files** (format v1, without `version`) are not read; they are refused with a clear error message. Deliberate limitation.
-- [ ] **3. Large files:** writing is whole-file (needs a local cache, and there is no message when the disk is too small),
-  and a changed file is always re-uploaded completely. Multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`,
-  default 4).
-- [x] **4. Token refresh** (`/users/cli/refresh`) is verified against the real service by the live test. With an
-  already expired token a new `login` is required (expected behaviour).
-- [ ] **5. Conflict handling** for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
-- [x] **6. Permissions:** behaviour on an unloadable permissions file is implemented and tested: `mount` aborts with exit
-  code 1, a missing file is not an error, and `--ignore-permission-errors` mounts **read-only** without overwriting the
-  existing file. Still missing: ACLs and xattrs.
-- [ ] **7. Not implemented:** workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
-- [ ] **8. Credentials at rest:** token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600).
+- Legacy files (format v1, without `version`) are not read; they are refused with a clear error message. Deliberate limitation.
+
+- Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
+- Not implemented workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
+- Credentials at rest: token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600).
   An OS keyring is not used yet.
