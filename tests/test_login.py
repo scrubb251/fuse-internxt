@@ -115,3 +115,17 @@ def test_expired_session_surfaces_as_error(mock):
     with pytest.raises(InternxtError) as e:
         trio.run(go)
     assert e.value.status == 401
+
+
+def test_forced_refresh_fails_loudly_when_refused(mock):
+    mock.tokens.clear()  # the mock now rejects the current token
+    client = InternxtAPI(mock.creds, save_path=None, transport=mock.transport)
+
+    async def go():
+        try:
+            await client.refresh_token()
+        finally:
+            await client.aclose()
+
+    with pytest.raises(InternxtError, match="refresh failed"):
+        trio.run(go)

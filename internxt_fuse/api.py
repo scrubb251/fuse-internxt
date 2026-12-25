@@ -193,14 +193,23 @@ class InternxtAPI:
 
     # ---- plumbing -------------------------------------------------------
 
+    async def refresh_token(self) -> None:
+        """Fetch a new token now and save it; raises InternxtError if the server refuses."""
+        r = await self._http.get(f"{DRIVE_API}/users/cli/refresh", headers=_headers(self.creds.token))
+        new = r.json().get("newToken") if r.status_code == 200 else None
+        if not new:
+            raise InternxtError(f"token refresh failed (HTTP {r.status_code})")
+        self.creds.token = new
+        if self._save_path:
+            self.creds.save(self._save_path)
+
     async def _refresh_if_needed(self) -> None:
         if self.creds.token_expiry() - time.time() > 3 * 86400:
             return
-        r = await self._http.get(f"{DRIVE_API}/users/cli/refresh", headers=_headers(self.creds.token))
-        if r.status_code == 200 and r.json().get("newToken"):
-            self.creds.token = r.json()["newToken"]
-            if self._save_path:
-                self.creds.save(self._save_path)
+        try:
+            await self.refresh_token()
+        except (InternxtError, ValueError, httpx.HTTPError):
+            pass  # keep the old token; the request itself reports an expired session
 
     async def _drive(self, method: str, path: str, what: str, **kw) -> httpx.Response:
         await self._refresh_if_needed()

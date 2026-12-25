@@ -4,7 +4,7 @@
 
 Use a throw-away test account. Everything happens in a folder `internxt-fuse-live-<random>` in the
 Drive root, which is moved to the trash at the end. Permissions are not touched, so the hidden
-permissions file is not created. Not yet run against a real account by the author.
+permissions file is not created. 
 """
 
 import os
@@ -84,3 +84,23 @@ def test_real_account_roundtrip(live):
     (live / "sub" / "renamed.txt").unlink()
     (live / "sub").rmdir()
     assert os.listdir(live) == ["big.bin"]
+
+
+def test_token_refresh_against_real_service():
+    """Force a refresh (normally only done < 3 days before expiry) and keep working with the new token.
+
+    Fails (instead of silently using the old token) if the service refuses the refresh."""
+    tfa = (os.environ.get("INXT_TEST_TFA") or "").strip() or None
+    creds = api.login(EMAIL, PASSWORD, tfa)
+    old = creds.token
+    client = InternxtAPI(creds, save_path=None)
+
+    async def go():
+        try:
+            await client.refresh_token()
+            assert creds.token and creds.token != old
+            await client.list_folder(creds.root_folder_uuid)  # authenticated call with the new token
+        finally:
+            await client.aclose()
+
+    trio.run(go)
