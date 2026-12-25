@@ -15,6 +15,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import shutil
 import stat
 import tempfile
 import time
@@ -84,6 +85,40 @@ def _err(e: Exception) -> pyfuse3.FUSEError:
         return pyfuse3.FUSEError({404: errno.ENOENT, 409: errno.EEXIST, 402: errno.ENOSPC,
                                   403: errno.EACCES, 401: errno.EACCES}.get(e.status or 0, errno.EIO))
     return pyfuse3.FUSEError(errno.EIO)
+
+
+SPACE_MARGIN = 64 * 1024 * 1024  # free space to keep beyond the size of a file that is cached locally
+
+
+def _pread(path: str, off: int, size: int) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.pread(fd, size, off)
+    finally:
+        os.close(fd)
+
+
+def _pwrite(path: str, off: int, buf: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY)
+    try:
+        view = memoryview(buf)
+        while view:
+            n = os.pwrite(fd, view, off)
+            view, off = view[n:], off + n
+    finally:
+        os.close(fd)
+
+
+def _write_chunk(f, chunk: bytes) -> None:
+    f.write(chunk)
+
+
+def _os_err(e: OSError, cache_dir: str) -> pyfuse3.FUSEError:
+    if e.errno == errno.ENOSPC:
+        log.error("no space left in the local cache directory %s (use --cache-dir to pick a bigger disk)", cache_dir)
+        return pyfuse3.FUSEError(errno.ENOSPC)
+    log.exception("local cache I/O error")
+    return pyfuse3.FUSEError(e.errno or errno.EIO)
 
 
 class InternxtFS(pyfuse3.Operations):
@@ -443,7 +478,14 @@ class InternxtFS(pyfuse3.Operations):
                 raise pyfuse3.FUSEError(errno.EISDIR)
             of = await self._materialize(n)
             try:
-                os.truncate(of.path, attr.st_size)
+                async with of.lock:
+                    grow = attr.st_size - os.path.getsize(of.path)
+                    if grow > 0:
+                        self._check_cache_space(grow)
+                    try:
+                        await trio.to_thread.run_sync(os.truncate, of.path, attr.st_size)
+                    except OSError as e:
+                        raise _os_err(e, self.cache_dir)
                 of.dirty = True
                 n.mtime = time.time()
                 if of.refs == 0:
@@ -582,19 +624,37 @@ class InternxtFS(pyfuse3.Operations):
             of = self.open_files[n.inode] = OpenFile(n)
         return of
 
+    def _check_cache_space(self, needed: int) -> None:
+        """Fail early with ENOSPC when the local cache cannot hold `needed` more bytes."""
+        try:
+            free = shutil.disk_usage(self.cache_dir).free
+        except OSError:
+            return
+        if free < needed + SPACE_MARGIN:
+            log.error("not enough local space in %s: need %d MiB (+%d MiB reserve), %d MiB free; "
+                      "use --cache-dir to pick a bigger disk", self.cache_dir, needed >> 20,
+                      SPACE_MARGIN >> 20, free >> 20)
+            raise pyfuse3.FUSEError(errno.ENOSPC)
+
     async def _materialize(self, n: Node, truncate: bool = False) -> OpenFile:
         of = self._get_open(n)
         async with of.lock:
             if of.path is None:
+                if n.file_id and n.size and not truncate:
+                    self._check_cache_space(n.size)
                 fd, path = tempfile.mkstemp(dir=self.cache_dir)
                 try:
                     with os.fdopen(fd, "wb") as f:
                         if n.file_id and n.size and not truncate:
                             async for chunk in self.api.download(n.file_id):
-                                f.write(chunk)
-                except Exception as e:
+                                await trio.to_thread.run_sync(_write_chunk, f, chunk)
+                except BaseException as e:
                     os.unlink(path)
-                    raise _err(e)
+                    if isinstance(e, OSError):
+                        raise _os_err(e, self.cache_dir)
+                    if isinstance(e, Exception):
+                        raise _err(e)
+                    raise
                 of.path, of.buf = path, b""
                 if truncate:
                     of.dirty = True
@@ -637,9 +697,10 @@ class InternxtFS(pyfuse3.Operations):
     async def read(self, fh, off, size):
         of = self.open_files[fh]
         if of.path:
-            with open(of.path, "rb") as f:
-                f.seek(off)
-                return f.read(size)
+            try:
+                return await trio.to_thread.run_sync(_pread, of.path, off, size)
+            except OSError as e:
+                raise _os_err(e, self.cache_dir)
         n = of.node
         if off >= n.size or not n.file_id:
             return b""
@@ -660,10 +721,13 @@ class InternxtFS(pyfuse3.Operations):
             raise pyfuse3.FUSEError(errno.EBADF)
         self._check_writable()
         self._deny_locked(of.node)
-        with open(of.path, "r+b") as f:
-            f.seek(off)
-            f.write(buf)
-        of.dirty = True
+        # The lock keeps writes from changing the file while _commit uploads it.
+        async with of.lock:
+            try:
+                await trio.to_thread.run_sync(_pwrite, of.path, off, bytes(buf))
+            except OSError as e:
+                raise _os_err(e, self.cache_dir)
+            of.dirty = True
         of.node.mtime = time.time()
         return len(buf)
 

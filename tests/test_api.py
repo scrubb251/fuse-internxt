@@ -3,6 +3,7 @@
 import hashlib
 import os
 
+import httpx
 import pytest
 import trio
 
@@ -103,12 +104,59 @@ def test_multipart_upload_runs_parts_in_parallel(client, tmp_path, monkeypatch):
     assert 1 < state["peak"] <= 3
 
 
-def test_multipart_upload_failure_aborts(client, tmp_path, monkeypatch):
+def _small_parts(monkeypatch):
     monkeypatch.setattr(api_mod, "MULTIPART_THRESHOLD", 500_000)
     monkeypatch.setattr(api_mod, "PART_SIZE", 100_000)
-    _track_puts(client, fail_part=2)
+    monkeypatch.setattr(api_mod, "PART_RETRY_DELAY", 0)
+
+
+def test_multipart_upload_failure_aborts(client, tmp_path, monkeypatch):
+    _small_parts(monkeypatch)
+    _track_puts(client, fail_part=2)  # a non-HTTP error is retried, then given up
+    monkeypatch.setattr(api_mod, "PART_ATTEMPTS", 1)
     with pytest.raises(api_mod.InternxtError):
         run(client, lambda: client.upload(write(tmp_path, os.urandom(1_234_567))))
+
+
+def test_failed_part_is_retried(client, tmp_path, monkeypatch):
+    _small_parts(monkeypatch)
+    data = os.urandom(1_234_567)
+    calls = {"n": 0}
+    orig = client._http.put
+
+    async def put(url, *a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:  # second PUT: transient server error
+            return httpx.Response(503, text="try later")
+        if calls["n"] == 3:  # and a dropped connection
+            raise httpx.ReadError("reset")
+        return await orig(url, *a, **kw)
+
+    client._http.put = put
+
+    async def go():
+        fid = await client.upload(write(tmp_path, data))
+        return await collect(client.download(fid))
+
+    assert run(client, go) == data
+    assert calls["n"] == 13 + 2  # 13 parts + the two retries
+
+
+@pytest.mark.parametrize("status, retried", [(503, True), (429, True), (403, False)])
+def test_part_gives_up_after_attempts_and_skips_client_errors(client, tmp_path, monkeypatch, status, retried):
+    _small_parts(monkeypatch)
+    monkeypatch.setattr(api_mod, "UPLOAD_CONCURRENCY", 1)  # one part at a time: exact call counts
+    calls = {"n": 0}
+
+    async def put(url, *a, **kw):
+        calls["n"] += 1
+        return httpx.Response(status, text="no")
+
+    client._http.put = put
+    with pytest.raises(api_mod.InternxtError) as ei:
+        run(client, lambda: client.upload(write(tmp_path, os.urandom(600_000))))
+    assert ei.value.status == status
+    assert calls["n"] == (api_mod.PART_ATTEMPTS if retried else 1)
 
 
 def test_range_downloads_match_plaintext(client, tmp_path):

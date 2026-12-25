@@ -120,6 +120,7 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
 
 - Legacy files (format v1, without `version`) are not read; they are refused with a clear error message. Deliberate limitation.
 
+- Large files: writing is whole-file (the file is downloaded to the local cache first, so enough free space in `--cache-dir` is needed; if there is not, the open fails with `ENOSPC` and a message in the log), and a changed file is always re-uploaded completely. Multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4) and failed parts are retried (4 tries). Local file I/O runs in worker threads. Interrupted uploads are not resumed.
 - Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
 - Not implemented workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
 - Credentials at rest: token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600).
