@@ -29,20 +29,27 @@ def _duration(text: str) -> float:
         raise argparse.ArgumentTypeError(str(e))
 
 
+def _prompt_login(email: str | None) -> api.Credentials:
+    """Ask for email (unless given), password and, if enabled, the 2FA code on the terminal, then log in."""
+    api.check_url(api.DRIVE_API)  # fail before asking for a password
+    email = email or input("Email: ")
+    password = getpass.getpass("Password: ")
+    tfa = None
+    if api.needs_2fa(email):
+        tfa = input("2FA-Code: ").strip()
+    return api.login(email, password, tfa)
+
+
 def cmd_login(args) -> int:
     try:
-        api.check_url(api.DRIVE_API)  # fail before asking for a password
-        email = args.email or input("Email: ")
-        password = getpass.getpass("Password: ")
-        tfa = None
-        if api.needs_2fa(email):
-            tfa = input("2FA-Code: ").strip()
-        creds = api.login(email, password, tfa)
+        creds = _prompt_login(args.email)
     except api.InternxtError as e:
         print(f"Login failed: {e}", file=sys.stderr)
         return 1
     creds.save()
     print(f"Logged in as {creds.email}. Credentials saved to {api.CREDENTIALS_FILE}")
+    print("Note: the token and the mnemonic (the master key for all your files) are stored UNENCRYPTED "
+          "(file mode 0600). Without `login`, `mount` asks for the password each time and stores nothing.")
     return 0
 
 
@@ -114,11 +121,22 @@ async def serve(fs: InternxtFS, ignore_permission_errors: bool, report) -> int:
 
 
 def cmd_mount(args) -> int:
+    save_path = api.CREDENTIALS_FILE
     try:
         creds = api.Credentials.load()
     except FileNotFoundError:
-        print("Not logged in. Please run `internxt-fuse login` first.", file=sys.stderr)
-        return 1
+        # No stored credentials: log in now, on the terminal and before forking, and keep everything
+        # in memory only (also a refreshed token is never written to disk in this mode).
+        if not sys.stdin.isatty():
+            print("Not logged in and no terminal to ask for the password. Run `internxt-fuse mount` "
+                  "from a terminal, or run `internxt-fuse login` first.", file=sys.stderr)
+            return 1
+        try:
+            creds = _prompt_login(args.email)
+        except api.InternxtError as e:
+            print(f"Login failed: {e}", file=sys.stderr)
+            return 1
+        save_path = None
     # absolute paths: the daemon chdirs to /
     args.mountpoint = os.path.abspath(args.mountpoint)
     if args.cache_dir:
@@ -146,7 +164,7 @@ def cmd_mount(args) -> int:
 
     client = None
     try:
-        client = api.InternxtAPI(creds)
+        client = api.InternxtAPI(creds, save_path=save_path)
         fs = InternxtFS(client, cache_dir=args.cache_dir, dir_ttl=args.dir_ttl, worm_retention=(args.worm_retention or parse_duration(DEFAULT_RETENTION)) if args.worm else 0,
                         worm_exclude=args.worm_exclude)
         opts = set(pyfuse3.default_options)
@@ -189,6 +207,7 @@ def main(argv=None) -> None:
     m = sub.add_parser("mount", help="mount the Drive (then keeps running in the background; unmount with fusermount3 -u)")
     m.add_argument("-f", "--foreground", action="store_true", help="stay in the foreground (Ctrl+C unmounts)")
     m.add_argument("--log-file", help="log file when running in the background (default: ~/.config/internxt-fuse/mount.log)")
+    m.add_argument("--email", help="email address for the login prompt (only if no credentials are stored)")
     m.add_argument("mountpoint")
     m.add_argument("--cache-dir", help="directory for local write caches")
     m.add_argument("--dir-ttl", type=float, default=30.0, help="seconds directory listings are cached")
