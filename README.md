@@ -112,18 +112,16 @@ The FUSE tests need `fuse3`, `libfuse3-dev` and `/dev/fuse` (they are skipped ot
 | `test_worm.py` | WORM: locking via chmod/create, enforcement even as root, expiry, fixed end date across remounts, excluded folders, duration parser |
 | `test_security.py` | HTTPS enforcement (gateway, storage URLs, redirects, login), localhost exception, no certificate-check bypass, no leaked query strings |
 | `test_cli.py` | real processes: background mount with exit code 0, abort with 1, unmount |
-| `live/test_live.py` | **optional**, against a real account (`run_tests.sh` asks for e-mail, password and, if needed, a 2FA code on a terminal, nothing is stored; or set `INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); has not been run against a real account yet |
+| `live/test_live.py` | **optional**, against a real account (`run_tests.sh` asks for e-mail, password and, if needed, a 2FA code on a terminal, nothing is stored; or set `INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); passes against a real account (login, upload/download incl. a 5 MB file, rename, delete, forced token refresh) |
 
 The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes and multipart ETags like the real server.
 
 ## Known gaps / next steps
 
-1. **Test against a real account** (login, upload, download) – the most important open point. The API is
-   not publicly documented and the client sends `internxt-client: internxt-fuse`; Internxt may reject
-   unknown clients or require headers (e.g. `x-internxt-desktop-header`).
-2. Legacy files (format v1, without `version`) are not read.
-3. Large files: writing is whole-file (needs a local cache), multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4), but a changed file is always re-uploaded completely. Failed upload parts are retried (4 tries with back-off for network errors and HTTP 5xx/408/429). Opening a large file for writing fails early with `ENOSPC` if the cache directory (`--cache-dir`) has too little free space. Local file I/O runs in worker threads, so large reads/writes no longer block other requests.
-4. Token refresh is implemented (`/users/cli/refresh`) but untested against the real service; with an expired token `login` is required.
-5. Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
-6. Permissions: no ACLs/xattrs. If the permissions file cannot be loaded at mount time (network, broken JSON, unknown version), `mount` aborts with exit code 1; a missing file is not an error. With `--ignore-permission-errors` it mounts anyway, but **read-only** (the WORM state is unknown), and the existing file is never overwritten.
-7. Workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
+- Legacy files (format v1, without `version`) are not read; they are refused with a clear error message. Deliberate limitation.
+
+- Large files: writing is whole-file (the file is downloaded to the local cache first, so enough free space in `--cache-dir` is needed; if there is not, the open fails with `ENOSPC` and a message in the log), and a changed file is always re-uploaded completely. Multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4) and failed parts are retried (4 tries). Local file I/O runs in worker threads. Interrupted uploads are not resumed.
+- Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
+- Not implemented workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
+- Credentials at rest: token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600).
+  An OS keyring is not used yet.
