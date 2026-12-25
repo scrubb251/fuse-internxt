@@ -30,6 +30,16 @@ def eperm(op):
     assert e.value.errno == errno.EPERM, e.value
 
 
+def denied_write(op):
+    """Opening or truncating a read-only file for writing. As root only the module can refuse (EPERM); as a normal
+    user the kernel permission check (default_permissions) may refuse first (EACCES)."""
+    if os.geteuid() == 0:
+        return eperm(op)
+    with pytest.raises(OSError) as e:
+        op()
+    assert e.value.errno in (errno.EPERM, errno.EACCES), e.value
+
+
 @pytest.fixture()
 def clock():
     return Clock()
@@ -37,8 +47,8 @@ def clock():
 
 @pytest.fixture()
 def worm(tmp_path, mock, clock):
-    """Mount with a 1 hour retention and a fake clock. Tests run as root, so every refusal below
-    comes from the module and not from the kernel permission check."""
+    """Mount with a 1 hour retention and a fake clock. Refusals below come from the module; when
+    not running as root the kernel may refuse some opens first (see denied_write)."""
     with mounted(tmp_path, mock, "mnt", worm_retention=HOUR) as (mp, fs, run):
         fs.now = clock
         yield mp, fs, run, mock
@@ -58,9 +68,9 @@ def test_chmod_readonly_locks_file_everywhere_and_persists_dates(worm, clock):
     os.chmod(f, 0o444)
     (lock,) = locks(mock).values()  # saved before chmod returned, no explicit flush
     assert from_iso(lock["at"]) == clock.t and from_iso(lock["until"]) == clock.t + HOUR
-    eperm(lambda: open(f, "w"))
-    eperm(lambda: open(f, "a"))
-    eperm(lambda: os.truncate(f, 0))
+    denied_write(lambda: open(f, "w"))
+    denied_write(lambda: open(f, "a"))
+    denied_write(lambda: os.truncate(f, 0))
     eperm(lambda: os.unlink(f))
     eperm(lambda: os.rename(f, mp / "docs" / "b.txt"))
     eperm(lambda: os.rename(f, mp / "b.txt"))
@@ -77,7 +87,9 @@ def test_files_with_write_permission_stay_normal(worm):
     mp, fs, run, mock = worm
     (mp / "w.txt").write_text("1")
     os.chmod(mp / "w.txt", 0o644)
-    os.chmod(mp / "w.txt", 0o464)  # group still has write permission
+    os.chmod(mp / "w.txt", 0o464)  # group still has write permission: no lock
+    assert locks(mock) == {}
+    os.chmod(mp / "w.txt", 0o644)  # (the owner could not write with 0o464 when not running as root)
     (mp / "w.txt").write_text("2")
     (mp / "w.txt").unlink()
     assert locks(mock) == {}
@@ -93,7 +105,7 @@ def test_create_with_readonly_mode_locks_after_close(worm):
     os.close(fd)
     assert (mp / "c.txt").read_text() == "data more"
     assert len(locks(mock)) == 1
-    eperm(lambda: open(mp / "c.txt", "w"))
+    denied_write(lambda: open(mp / "c.txt", "w"))
 
 
 @needs_fuse
@@ -147,7 +159,7 @@ def test_expiry_is_fixed_at_lock_time_and_survives_remount_with_other_retention(
     assert until == clock.t + HOUR
     with mounted(tmp_path, mock, "m2", worm_retention=10 * HOUR) as (mp, fs, run):  # different duration, no lock option
         fs.now = clock
-        eperm(lambda: open(mp / "k.txt", "w"))
+        denied_write(lambda: open(mp / "k.txt", "w"))
         eperm(lambda: os.unlink(mp / "k.txt"))
         (mp / "n.txt").write_text("n")
         os.chmod(mp / "n.txt", 0o400)
@@ -171,7 +183,7 @@ def test_worm_not_enabled_creates_no_locks_but_existing_locks_hold(tmp_path, moc
         (mp / "o.txt").unlink()  # no new lock
         assert len(locks(mock)) == 1
         eperm(lambda: os.unlink(mp / "old.txt"))  # but the old one holds until it expires
-        eperm(lambda: open(mp / "old.txt", "w"))
+        denied_write(lambda: open(mp / "old.txt", "w"))
         clock.advance(HOUR + 1)
         (mp / "old.txt").unlink()
 
@@ -234,7 +246,7 @@ def test_excluded_folders_get_no_new_locks_but_existing_locks_hold(tmp_path, moc
         os.chmod(mp / "other" / "c", 0o444)
         eperm(lambda: os.unlink(mp / "other" / "c"))  # elsewhere WORM applies
         eperm(lambda: os.unlink(mp / "git" / "old.txt"))  # an existing lock cannot be sidestepped
-        eperm(lambda: open(mp / "git" / "old.txt", "w"))
+        denied_write(lambda: open(mp / "git" / "old.txt", "w"))
     with mounted(tmp_path, mock, "m3") as (mp, fs, run):  # exclusion belongs to one mount only
         (mp / "git" / "again").write_text("1")
         os.chmod(mp / "git" / "again", 0o444)
