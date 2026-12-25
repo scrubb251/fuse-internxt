@@ -27,7 +27,14 @@ pytestmark = [needs_fuse, pytest.mark.skipif(not (EMAIL and PASSWORD), reason="I
 
 @pytest.fixture()
 def live(tmp_path):
-    creds = api.login(EMAIL, PASSWORD, os.environ.get("INXT_TEST_TFA"))
+    tfa = (os.environ.get("INXT_TEST_TFA") or "").strip() or None
+    if not tfa and api.needs_2fa(EMAIL):  # without the code the server answers a bare "Wrong login credentials"
+        pytest.fail("This account uses 2FA: set INXT_TEST_TFA to the current code.")
+    try:
+        creds = api.login(EMAIL, PASSWORD, tfa)
+    except api.InternxtError as e:
+        pytest.fail(f"{e} (checked: e-mail {EMAIL!r}, password length {len(PASSWORD)}, 2FA code "
+                    f"{'given' if tfa else 'not needed'})")
     client = InternxtAPI(creds, save_path=None)
     fs = InternxtFS(client, cache_dir=str(tmp_path), dir_ttl=0)
     mp = tmp_path / "mnt"
