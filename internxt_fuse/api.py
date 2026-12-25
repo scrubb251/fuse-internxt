@@ -33,6 +33,8 @@ CLIENT_VERSION = "0.1.0"
 MULTIPART_THRESHOLD = 100 * 1024 * 1024
 PART_SIZE = 15 * 1024 * 1024
 IO_CHUNK = 1024 * 1024
+SEND_SLICE = 256 * 1024  # request bodies are sent in slices of this size, see _put_part
+FINISH_TIMEOUT = httpx.Timeout(300, connect=20)  # the server assembles all parts before it answers
 PART_ATTEMPTS = 4  # tries per multipart part (network errors, HTTP 5xx/408/429)
 PART_RETRY_DELAY = 1.0  # seconds before the 2nd try, doubled each time
 UPLOAD_CONCURRENCY = 4  # parallel parts; memory use is about UPLOAD_CONCURRENCY * PART_SIZE
@@ -138,6 +140,11 @@ def _check(r: httpx.Response, what: str) -> httpx.Response:
             body = ""
         raise InternxtError(f"{what} failed: HTTP {r.status_code} {body}", r.status_code)
     return r
+
+
+def _describe(e: BaseException) -> str:
+    """Error type plus message: httpx timeouts have an empty message."""
+    return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
 
 
 def _retryable(e: Exception) -> bool:
@@ -348,6 +355,21 @@ class InternxtAPI:
                     raise InternxtError("download failed: shard hash mismatch (data was modified)")
             shard_start += size
 
+    async def _put_part(self, url: str, ct: bytes) -> httpx.Response:
+        """PUT one encrypted part.
+
+        The body is sent in small slices (with an explicit Content-Length). httpx applies the write
+        timeout to every single write, so with the whole part as one block a slow uplink would hit the
+        timeout merely because the block is big; in slices it only fires when no data moves for that long.
+        """
+        async def body():
+            view = memoryview(ct)
+            for i in range(0, len(view), SEND_SLICE):
+                yield bytes(view[i:i + SEND_SLICE])
+
+        return await self._http.put(url, content=body(), headers={"Content-Length": str(len(ct)),
+                                                                   "Content-Type": "application/octet-stream"})
+
     async def upload(self, path: str) -> str | None:
         """Encrypt and upload a local file, return its network fileId (None if empty)."""
         size = os.path.getsize(path)
@@ -395,13 +417,16 @@ class InternxtAPI:
                     try:
                         for attempt in range(1, max(1, PART_ATTEMPTS) + 1):
                             try:
-                                r = _check(await self._http.put(url, content=ct), f"upload part {n}")
+                                r = _check(await self._put_part(url, ct), f"upload part {n}")
                                 break
                             except (httpx.TransportError, InternxtError) as e:
                                 if attempt >= PART_ATTEMPTS or not _retryable(e):
-                                    raise
+                                    if isinstance(e, InternxtError):
+                                        raise
+                                    raise InternxtError(f"upload part {n} failed after {attempt} tries: "
+                                                        f"{_describe(e)}") from e
                                 log.warning("upload part %d failed (%s), retry %d/%d",
-                                            n, e, attempt, PART_ATTEMPTS - 1)
+                                            n, _describe(e), attempt, PART_ATTEMPTS - 1)
                                 await trio.sleep(PART_RETRY_DELAY * 2 ** (attempt - 1))
                         done[n] = {"PartNumber": n, "ETag": r.headers["etag"]}
                     finally:
@@ -424,7 +449,7 @@ class InternxtAPI:
 
         shard["hash"] = crypto.shard_hash(sha.digest())
         fin = await self._net("POST", f"/v2/buckets/{b}/files/finish", "finish upload",
-                              json={"index": index.hex(), "shards": [shard]})
+                              timeout=FINISH_TIMEOUT, json={"index": index.hex(), "shards": [shard]})
         return fin.json()["id"]
 
 

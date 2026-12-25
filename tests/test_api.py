@@ -284,3 +284,85 @@ def test_range_download_rejects_server_ignoring_range(client, mock, tmp_path, mo
 
     with pytest.raises(InternxtError, match="Range"):
         run(client, go)
+
+
+def _slow_server(chunk=512 * 1024, pause=0.05):
+    """Local HTTP server that reads a request body slowly (about 10 MB/s) but steadily."""
+    import socket
+    import threading
+    import time
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    got = {"bytes": 0, "headers": b""}
+
+    def serve():
+        conn, _ = srv.accept()
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += conn.recv(65536)
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            got["headers"] = head
+            length = int([h.split(b":")[1] for h in head.split(b"\r\n") if h.lower().startswith(b"content-length")][0])
+            got["bytes"] = len(rest)
+            while got["bytes"] < length:
+                time.sleep(pause)
+                got["bytes"] += len(conn.recv(chunk))
+            conn.sendall(b'HTTP/1.1 200 OK\r\nETag: "x"\r\nContent-Length: 0\r\n\r\n')
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return srv.getsockname()[1], got, t
+
+
+def test_slow_but_steady_part_upload_does_not_hit_write_timeout(client):
+    """A part that takes longer than the write timeout in total must succeed while data keeps flowing."""
+    port, got, t = _slow_server()
+    data = os.urandom(24 * 1024 * 1024)  # ~2.4 s at the server's speed, timeout below is 0.5 s
+    client._http = httpx.AsyncClient(timeout=httpx.Timeout(30, connect=5, write=0.5),
+                                     event_hooks={"request": [api_mod._check_request_async]})
+
+    async def go():
+        try:
+            return await client._put_part(f"http://127.0.0.1:{port}/part", data)
+        finally:
+            await client._http.aclose()
+
+    r = trio.run(go)
+    t.join(10)
+    assert r.status_code == 200 and got["bytes"] == len(data)
+    assert b"transfer-encoding" not in got["headers"].lower()  # sent with Content-Length, not chunked
+
+
+def test_stalled_part_upload_still_times_out(client):
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)  # accepts the connection but never reads
+    port = srv.getsockname()[1]
+    client._http = httpx.AsyncClient(timeout=httpx.Timeout(0.5, connect=5),
+                                     event_hooks={"request": [api_mod._check_request_async]})
+
+    async def go():
+        try:
+            await client._put_part(f"http://127.0.0.1:{port}/part", os.urandom(64 * 1024 * 1024))
+        finally:
+            await client._http.aclose()
+
+    with pytest.raises(httpx.TimeoutException):
+        trio.run(go)
+    srv.close()
+
+
+def test_final_part_error_names_the_error_type(client, tmp_path, monkeypatch):
+    _small_parts(monkeypatch)
+    monkeypatch.setattr(api_mod, "PART_ATTEMPTS", 2)
+
+    async def put(url, *a, **kw):
+        raise httpx.WriteTimeout("")
+
+    client._http.put = put
+    with pytest.raises(api_mod.InternxtError, match="WriteTimeout"):
+        run(client, lambda: client.upload(write(tmp_path, os.urandom(600_000))))

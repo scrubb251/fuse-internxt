@@ -56,6 +56,7 @@ class OpenFile:
     refs: int = 0
     path: str | None = None  # local cache file (writable mode)
     dirty: bool = False
+    upload_failed: bool = False  # the last upload attempt failed and nothing was written since
     buf_off: int = 0
     buf: bytes = b""
     lock: trio.Lock = field(default_factory=trio.Lock)
@@ -486,7 +487,7 @@ class InternxtFS(pyfuse3.Operations):
                         await trio.to_thread.run_sync(os.truncate, of.path, attr.st_size)
                     except OSError as e:
                         raise _os_err(e, self.cache_dir)
-                of.dirty = True
+                of.dirty, of.upload_failed = True, False
                 n.mtime = time.time()
                 if of.refs == 0:
                     await self._commit(of)
@@ -657,7 +658,7 @@ class InternxtFS(pyfuse3.Operations):
                     raise
                 of.path, of.buf = path, b""
                 if truncate:
-                    of.dirty = True
+                    of.dirty, of.upload_failed = True, False
         return of
 
     async def open(self, inode, flags, ctx):
@@ -727,7 +728,7 @@ class InternxtFS(pyfuse3.Operations):
                 await trio.to_thread.run_sync(_pwrite, of.path, off, bytes(buf))
             except OSError as e:
                 raise _os_err(e, self.cache_dir)
-            of.dirty = True
+            of.dirty, of.upload_failed = True, False
         of.node.mtime = time.time()
         return len(buf)
 
@@ -753,6 +754,7 @@ class InternxtFS(pyfuse3.Operations):
                 else:
                     await self.api.replace_file(n.uuid, file_id, size)
             except Exception as e:
+                of.upload_failed = True
                 raise _err(e)
             n.size, n.file_id, n.mtime = size, file_id, time.time()
             of.dirty = False
@@ -783,7 +785,12 @@ class InternxtFS(pyfuse3.Operations):
             return
         of.refs -= 1
         if of.refs <= 0:
-            if of.dirty:
+            if of.dirty and of.upload_failed:
+                # flush() already reported this failure to the application; do not start the whole
+                # (possibly very long) upload over again without a new write.
+                log.error("upload of %s failed, local copy kept at %s", of.node.name, of.path)
+                of.path = None  # keep the file on disk for recovery
+            elif of.dirty:
                 try:
                     await self._commit(of)
                 except pyfuse3.FUSEError:
