@@ -112,18 +112,24 @@ The FUSE tests need `fuse3`, `libfuse3-dev` and `/dev/fuse` (they are skipped ot
 | `test_worm.py` | WORM: locking via chmod/create, enforcement even as root, expiry, fixed end date across remounts, excluded folders, duration parser |
 | `test_security.py` | HTTPS enforcement (gateway, storage URLs, redirects, login), localhost exception, no certificate-check bypass, no leaked query strings |
 | `test_cli.py` | real processes: background mount with exit code 0, abort with 1, unmount |
-| `live/test_live.py` | **optional**, against a real account (`run_tests.sh` asks for e-mail, password and, if needed, a 2FA code on a terminal, nothing is stored; or set `INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); has not been run against a real account yet |
+| `live/test_live.py` | **optional**, against a real account (`run_tests.sh` asks for e-mail, password and, if needed, a 2FA code on a terminal, nothing is stored; or set `INXT_TEST_EMAIL`, `INXT_TEST_PASSWORD`, `INXT_TEST_TFA`); passes against a real account (login, upload/download incl. a 5 MB file, rename, delete, forced token refresh) |
 
 The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes and multipart ETags like the real server.
 
 ## Known gaps / next steps
 
-1. **Test against a real account** (login, upload, download) – the most important open point. The API is
-   not publicly documented and the client sends `internxt-client: internxt-fuse`; Internxt may reject
-   unknown clients or require headers (e.g. `x-internxt-desktop-header`).
-2. Legacy files (format v1, without `version`) are not read.
-3. Large files: writing is whole-file (needs a local cache), multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4), but a changed file is always re-uploaded completely.
-4. Token refresh is implemented (`/users/cli/refresh`) but untested against the real service; with an expired token `login` is required.
-5. Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
-6. Permissions: no ACLs/xattrs. If the permissions file cannot be loaded at mount time (network, broken JSON, unknown version), `mount` aborts with exit code 1; a missing file is not an error. With `--ignore-permission-errors` it mounts anyway, but **read-only** (the WORM state is unknown), and the existing file is never overwritten.
-7. Workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
+- [x] **1. Test against a real account** (login, upload, download): `tests/live/test_live.py` passes against a real
+  account. Not covered by it: files over 100 MB (multipart) and accounts with 2FA only via `INXT_TEST_TFA`.
+- [ ] **2. Legacy files** (format v1, without `version`) are not read; they are refused with a clear error message. Deliberate limitation.
+- [ ] **3. Large files:** writing is whole-file (needs a local cache, and there is no message when the disk is too small),
+  and a changed file is always re-uploaded completely. Multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`,
+  default 4); this is tested against the mock, not yet against the real service with files over 100 MB.
+- [x] **4. Token refresh** (`/users/cli/refresh`) is verified against the real service by the live test. With an
+  already expired token a new `login` is required (expected behaviour).
+- [ ] **5. Conflict handling** for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
+- [x] **6. Permissions:** behaviour on an unloadable permissions file is implemented and tested: `mount` aborts with exit
+  code 1, a missing file is not an error, and `--ignore-permission-errors` mounts **read-only** without overwriting the
+  existing file. Still missing: ACLs and xattrs.
+- [ ] **7. Not implemented:** workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
+- [ ] **8. Credentials at rest:** token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600).
+  An OS keyring is not used yet.
