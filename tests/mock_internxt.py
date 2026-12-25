@@ -33,6 +33,7 @@ class MockInternxt:
 
     def __init__(self, creds: Credentials):
         self.creds = creds
+        self.stale_trash_listing = False  # listings still return trashed entries (as if EXISTS), like a lagging server
         self.folders: dict[str, dict] = {creds.root_folder_uuid: {"uuid": creds.root_folder_uuid,
                                                                   "plainName": "", "parentUuid": None,
                                                                   "status": "EXISTS"}}
@@ -174,8 +175,8 @@ class MockInternxt:
             parent, kind = mm.groups()
             src = self.folders if kind == "folders" else self.files
             pk = "parentUuid" if kind == "folders" else "folderUuid"
-            items = [dict(v, size=str(v.get("size", 0))) if kind == "files" else v
-                     for v in src.values() if v[pk] == parent and v["status"] == "EXISTS"]
+            items = [dict(v, size=str(v.get("size", 0)), status="EXISTS") if kind == "files" else dict(v, status="EXISTS")
+                     for v in src.values() if v[pk] == parent and (v["status"] == "EXISTS" or self.stale_trash_listing)]
             return self._page(items, req, kind)
         if m == "POST" and path == "/folders":
             if self.find(body["parentFolderUuid"], body["plainName"])[0]:
