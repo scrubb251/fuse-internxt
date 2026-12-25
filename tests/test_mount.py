@@ -97,3 +97,31 @@ def test_trashed_entries_stay_hidden_while_server_listing_lags(mount):
     (mp / "gone.txt").unlink()
     assert os.listdir(mp) == []
     assert not (mp / "gone").exists()
+
+
+def test_not_enough_local_space_gives_enospc(mount, monkeypatch):
+    import errno
+    from internxt_fuse import fs as fs_mod
+    mp, mock = mount
+    (mp / "big.bin").write_bytes(os.urandom(100_000))
+    monkeypatch.setattr(fs_mod, "SPACE_MARGIN", 1 << 60)  # pretend the cache disk is (almost) full
+    with pytest.raises(OSError) as ei:
+        open(mp / "big.bin", "r+b")
+    assert ei.value.errno == errno.ENOSPC
+    # reading does not need a local copy and keeps working
+    assert len((mp / "big.bin").read_bytes()) == 100_000
+
+
+def test_large_file_roundtrip_with_threaded_io(mount):
+    mp, mock = mount
+    data = os.urandom(5 * 1024 * 1024 + 7)
+    p = mp / "t.bin"
+    with open(p, "wb") as f:
+        f.write(data)
+        f.seek(100)
+        f.write(b"X" * 50)
+    expect = bytearray(data)
+    expect[100:150] = b"X" * 50
+    assert p.read_bytes() == bytes(expect)
+    os.truncate(p, 1234)
+    assert p.read_bytes() == bytes(expect[:1234])

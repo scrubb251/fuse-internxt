@@ -122,7 +122,7 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
    not publicly documented and the client sends `internxt-client: internxt-fuse`; Internxt may reject
    unknown clients or require headers (e.g. `x-internxt-desktop-header`).
 2. Legacy files (format v1, without `version`) are not read.
-3. Large files: writing is whole-file (needs a local cache), multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4), but a changed file is always re-uploaded completely.
+3. Large files: writing is whole-file (needs a local cache), multipart parts are uploaded in parallel (`UPLOAD_CONCURRENCY`, default 4), but a changed file is always re-uploaded completely. Failed upload parts are retried (4 tries with back-off for network errors and HTTP 5xx/408/429). Opening a large file for writing fails early with `ENOSPC` if the cache directory (`--cache-dir`) has too little free space. Local file I/O runs in worker threads, so large reads/writes no longer block other requests.
 4. Token refresh is implemented (`/users/cli/refresh`) but untested against the real service; with an expired token `login` is required.
 5. Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
 6. Permissions: no ACLs/xattrs. If the permissions file cannot be loaded at mount time (network, broken JSON, unknown version), `mount` aborts with exit code 1; a missing file is not an error. With `--ignore-permission-errors` it mounts anyway, but **read-only** (the WORM state is unknown), and the existing file is never overwritten.

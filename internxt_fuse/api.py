@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import time
 from dataclasses import asdict, dataclass
@@ -32,9 +33,12 @@ CLIENT_VERSION = "0.1.0"
 MULTIPART_THRESHOLD = 100 * 1024 * 1024
 PART_SIZE = 15 * 1024 * 1024
 IO_CHUNK = 1024 * 1024
+PART_ATTEMPTS = 4  # tries per multipart part (network errors, HTTP 5xx/408/429)
+PART_RETRY_DELAY = 1.0  # seconds before the 2nd try, doubled each time
 UPLOAD_CONCURRENCY = 4  # parallel parts; memory use is about UPLOAD_CONCURRENCY * PART_SIZE
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "internxt-fuse"
+log = logging.getLogger(__name__)
 CREDENTIALS_FILE = CONFIG_DIR / "credentials.json"
 
 
@@ -134,6 +138,12 @@ def _check(r: httpx.Response, what: str) -> httpx.Response:
             body = ""
         raise InternxtError(f"{what} failed: HTTP {r.status_code} {body}", r.status_code)
     return r
+
+
+def _retryable(e: Exception) -> bool:
+    if isinstance(e, httpx.TransportError):
+        return True
+    return isinstance(e, InternxtError) and (e.status is None or e.status >= 500 or e.status in (408, 429))
 
 
 # --------------------------------------------------------------------------
@@ -358,11 +368,15 @@ class InternxtAPI:
         sha = hashlib.sha256()
 
         with open(path, "rb") as f:
+            def read_chunk(n: int) -> bytes:
+                """Read, encrypt and hash the next n bytes (runs in a worker thread, one at a time)."""
+                ct = enc.update(f.read(n))
+                sha.update(ct)
+                return ct
+
             if parts == 1:
                 async def body():
-                    while chunk := f.read(IO_CHUNK):
-                        ct = enc.update(chunk)
-                        sha.update(ct)
+                    while ct := await trio.to_thread.run_sync(read_chunk, IO_CHUNK):
                         yield ct
                 r = await self._http.put(up["url"], content=body(),
                                          headers={"Content-Type": "application/octet-stream",
@@ -379,7 +393,16 @@ class InternxtAPI:
 
                 async def put_part(n: int, url: str, ct: bytes) -> None:
                     try:
-                        r = _check(await self._http.put(url, content=ct), f"upload part {n}")
+                        for attempt in range(1, max(1, PART_ATTEMPTS) + 1):
+                            try:
+                                r = _check(await self._http.put(url, content=ct), f"upload part {n}")
+                                break
+                            except (httpx.TransportError, InternxtError) as e:
+                                if attempt >= PART_ATTEMPTS or not _retryable(e):
+                                    raise
+                                log.warning("upload part %d failed (%s), retry %d/%d",
+                                            n, e, attempt, PART_ATTEMPTS - 1)
+                                await trio.sleep(PART_RETRY_DELAY * 2 ** (attempt - 1))
                         done[n] = {"PartNumber": n, "ETag": r.headers["etag"]}
                     finally:
                         limiter.release_on_behalf_of(n)
@@ -389,8 +412,7 @@ class InternxtAPI:
                         for n, url in enumerate(up["urls"], start=1):
                             await limiter.acquire_on_behalf_of(n)
                             try:
-                                ct = enc.update(f.read(PART_SIZE))
-                                sha.update(ct)
+                                ct = await trio.to_thread.run_sync(read_chunk, PART_SIZE)
                             except BaseException:
                                 limiter.release_on_behalf_of(n)
                                 raise
