@@ -132,3 +132,7 @@ The mock API (`tests/mock_internxt.py`) checks bearer/basic auth, shard hashes a
 - Conflict handling for concurrent changes from several clients (currently: 30 s directory cache, last writer wins).
 - Not implemented workspaces/teams, shared folders, versioning, a systemd unit/`/etc/fstab` helper, a trash folder.
 - Credentials at rest: if you use `internxt-fuse login`, token and mnemonic (the master key for all files) are stored unencrypted in `credentials.json` (mode 0600). An OS keyring is not used yet. Without `login`, `mount` asks for the login and stores nothing (credentials only in process memory).
+
+## License
+
+Copyright (C) 2026 scrubb251. Licensed under the [GNU Affero General Public License v3.0 or later](https://www.gnu.org/licenses/agpl-3.0.html) (AGPL-3.0-or-later); see [LICENSE](LICENSE).
